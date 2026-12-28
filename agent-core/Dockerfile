@@ -3,6 +3,15 @@ ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
 FROM ${ROS_BASE_IMAGE}
 ARG PYPI_MIRROR
 
+# Both apt-get updates in this stage use the same source files.
+ARG APT_MIRROR=""
+RUN set -e; if [ -n "${APT_MIRROR}" ]; then \
+        for list in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do \
+            [ -f "$list" ] || continue; \
+            sed -E -i "s#https?://(mirrors[.]tencentyun[.]com|(archive|ports|security)[.]ubuntu[.]com)(/|[[:space:]]|$)#http://${APT_MIRROR}\3#g" "$list"; \
+        done; \
+    fi
+
 # Install ffmpeg + docker CLI + compose plugin (static binaries, avoid apt docker.io QEMU segfault).
 # --retry survives the transient TLS drops this network path has hit more than
 # once (curl exit 56 / HTTP2 stream errors) — retrying the whole RUN restarts

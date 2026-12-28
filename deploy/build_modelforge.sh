@@ -28,9 +28,12 @@ while (( $# )); do
     shift 2
 done
 
+APT_MIRROR=""
 case "${MIRROR}" in
     tencent) PYPI_MIRROR=https://mirrors.tencentyun.com/pypi/simple/ ;;
-    tuna) PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple/ ;;
+    tuna)
+        PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple/
+        APT_MIRROR=mirrors.tuna.tsinghua.edu.cn ;;
     none) PYPI_MIRROR=https://pypi.org/simple/ ;;
     *) die "Unknown mirror: ${MIRROR}" ;;
 esac
@@ -63,6 +66,7 @@ fi
 
 docker build --platform "linux/${ARCH}" \
     --build-arg "PYPI_MIRROR=${PYPI_MIRROR}" \
+    --build-arg "APT_MIRROR=${APT_MIRROR:-}" \
     --build-arg "IMAGE_TAG=${TAG}" \
     --tag "${IMAGE}" "${REPO_ROOT}/agent-core"
 
