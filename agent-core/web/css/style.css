@@ -3039,6 +3039,30 @@ html, body {
   flex: 1;
 }
 
+.deploy-source-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  margin-left: 8px;
+  background: var(--bg-secondary);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+.deploy-source-badge.is-modelforge {
+  color: #b45322;
+  background: rgba(201, 100, 50, 0.12);
+  border-color: rgba(201, 100, 50, 0.35);
+}
+.deploy-source-badge.is-offline {
+  color: #b91c1c;
+  background: rgba(220, 38, 38, 0.1);
+  border-color: rgba(220, 38, 38, 0.32);
+}
+
 .deploy-channel-selector {
   display: flex;
   align-items: center;
@@ -3576,6 +3600,18 @@ html, body {
   font-family: var(--font-mono);
   color: var(--text);
   white-space: nowrap;
+}
+.ver-source-pill {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  color: #b45322;
+  background: rgba(201, 100, 50, 0.12);
+  border: 1px solid rgba(201, 100, 50, 0.32);
+  border-radius: 3px;
+  padding: 1px 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .svc-ver-badge {
   font-size: 10px;

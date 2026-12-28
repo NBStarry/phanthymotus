@@ -1,0 +1,13 @@
+services:
+  modelforge-hub:
+    build: .
+    ports:
+      - '0.0.0.0:${MODELFORGE_PORT:-290}:290'
+    volumes:
+      - ./data:/data
+    environment:
+      MODELFORGE_ADMIN_KEY: ${MODELFORGE_ADMIN_KEY:-}
+      MODELFORGE_PUBLIC_URL: ${MODELFORGE_PUBLIC_URL:-}
+      MODELFORGE_UPSTREAM_URL: ${MODELFORGE_UPSTREAM_URL:-https://motus.phanthy.com}
+      MODELFORGE_OVERLAY_MODE: ${MODELFORGE_OVERLAY_MODE:-true}
+    restart: unless-stopped

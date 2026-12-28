@@ -1,5 +1,5 @@
 """
-registry.py — 从 resource-center (motus.phanthy.com) 获取已审核的镜像列表。
+registry.py — 从配置的镜像源获取已审核的镜像列表。
 
 GET /registry/catalog  → 返回按 category 分组的镜像列表及 release.* tags
 """
@@ -14,7 +14,7 @@ import fastapi
 
 router = fastapi.APIRouter(prefix='/registry', tags=['registry'])
 
-RESOURCE_CENTER_URL = os.environ.get('RESOURCE_CENTER_URL', 'https://motus.phanthy.com')
+RESOURCE_CENTER_URL = os.environ.get('RESOURCE_CENTER_URL', 'http://101.42.38.5:290').rstrip('/')
 
 # Service categories, in display order. A catalog item whose category is not in
 # this tuple is dropped — adding a new kind of service means adding it here.
@@ -26,7 +26,7 @@ def empty_catalog() -> dict:
 
 
 # ── Simple in-memory cache ──────────────────────────────────────────────────
-# Keyed by channel + host arch facets: without this, switching channels while a
+# Keyed by source, channel + host arch facets: without this, switching channels while a
 # stale cache entry from the previous channel is still within TTL would serve
 # mismatched data to any caller that doesn't pass refresh=true. The facets are in
 # the key for the same reason — they're constant per process today, but the
@@ -40,6 +40,7 @@ _CACHE_TTL = 300  # 5 minutes
 # counts let it tell the user exactly how many variants the website has that this
 # machine can't run.
 _last_filter = {'applied': False, 'hidden_tags': 0, 'hidden_images': 0}
+_last_source = {'url': '', 'name': '官方源', 'overlay': False, 'reachable': False}
 
 
 def _current_channel() -> str:
@@ -53,7 +54,7 @@ def _current_channel() -> str:
 def cache_key(channel: str) -> str:
     """Cache key for a catalog fetch. Callers that write into `_cache` must use this."""
     import hostarch
-    return f'{channel}|{hostarch.acc_arch()}|{hostarch.cpu_arch()}'
+    return f'{RESOURCE_CENTER_URL}|{channel}|{hostarch.acc_arch()}|{hostarch.cpu_arch()}'
 
 
 # ── Catalog fetch ─────────────────────────────────────────────────────────
@@ -69,7 +70,8 @@ def _build_catalog_sync(channel: str) -> dict:
         'acc_arch': hostarch.acc_arch(),
         'cpu_arch': hostarch.cpu_arch(),
     }
-    url = f'{RESOURCE_CENTER_URL}/api/images?' + urllib.parse.urlencode(query)
+    base_url = RESOURCE_CENTER_URL.rstrip('/')
+    url = f'{base_url}/api/images?' + urllib.parse.urlencode(query)
 
     print(f'[registry] fetching catalog from resource-center: {url}')
 
@@ -77,14 +79,21 @@ def _build_catalog_sync(channel: str) -> dict:
         req = urllib.request.Request(url, headers={'Accept': 'application/json'})
         with urllib.request.urlopen(req, timeout=15) as r:
             payload = json.load(r)
+        if not isinstance(payload, dict) or not payload.get('ok') or not isinstance(payload.get('data'), list):
+            raise ValueError('invalid catalog response')
+        catalog = _catalog_from_payload(payload)
     except Exception as e:
         print(f'[registry] resource-center fetch failed: {e}')
+        _last_source.update(url=base_url, name='官方源' if base_url == 'https://motus.phanthy.com' else 'ModelForge',
+                            overlay=False, reachable=False)
         return empty_catalog()
 
-    if not payload.get('ok') or not isinstance(payload.get('data'), list):
-        print(f'[registry] unexpected response: {str(payload)[:200]}')
-        return empty_catalog()
+    _last_source.update(url=base_url, name='ModelForge' if payload.get('source') == 'modelforge' else '官方源',
+                        overlay=bool(payload.get('overlay')), reachable=True)
+    return catalog
 
+
+def _catalog_from_payload(payload: dict) -> dict:
     # An arch-aware resource-center echoes the filter it applied.
     flt = payload.get('filter')
     if isinstance(flt, dict):
@@ -132,6 +141,7 @@ def _build_catalog_sync(channel: str) -> dict:
                 'size': '',
                 'imageRef': t.get('imageRef', ''),
                 'channel': t.get('channel', ''),
+                'source': t.get('source', ''),
                 # Which host this version needs. Absent from older resource-centers.
                 'acc_arch': t.get('accArch'),
                 'cpu_arch': t.get('cpuArch'),
@@ -171,7 +181,8 @@ async def registry_catalog(refresh: bool = False):
     cached = _cache.get(key)
     if not refresh and cached and (now - cached['ts']) < _CACHE_TTL:
         return {'code': 200, 'data': cached['data'], 'cached': True,
-                'facets': hostarch.facets(), 'filter': dict(_last_filter)}
+                'facets': hostarch.facets(), 'filter': dict(_last_filter),
+                'source': dict(cached.get('source', _last_source))}
 
     import asyncio
     loop = asyncio.get_event_loop()
@@ -180,6 +191,6 @@ async def registry_catalog(refresh: bool = False):
     except Exception as e:
         return {'code': 500, 'message': str(e), 'data': empty_catalog()}
 
-    _cache[key] = {'data': data, 'ts': now}
+    _cache[key] = {'data': data, 'ts': now, 'source': dict(_last_source)}
     return {'code': 200, 'data': data, 'cached': False,
-            'facets': hostarch.facets(), 'filter': dict(_last_filter)}
+            'facets': hostarch.facets(), 'filter': dict(_last_filter), 'source': dict(_last_source)}

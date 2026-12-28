@@ -28,6 +28,7 @@ let _statuses = {};   // driver_id → { running, status, running_image, image, 
 // _filter.applied 为 false 说明服务端不认识这两个参数（老版本），此时目录未经过滤。
 let _facets = null;   // { acc_arch, cpu_arch }
 let _filter = { applied: false, hidden_tags: 0, hidden_images: 0 };
+let _source = null;   // { url, name, overlay, reachable }
 
 let _logPolls = {};   // driver_id → intervalId
 let _currentChannel = 'ga'; // mirrors config.core.update_channel; kept in sync by _loadChannel/_onChannelChange
@@ -177,7 +178,31 @@ async function _loadCatalog(refresh = false) {
     // Only applied=true when resource-center actually understands the arch params — an
     // older one returns everything, and we must not claim the list was filtered.
     if (json.filter) _filter = json.filter;
+    if (json.source) _source = json.source;
+    _renderSourceBadge();
   } catch { /* keep existing */ }
+}
+
+function _renderSourceBadge() {
+  const el = document.getElementById('deploy-source-badge');
+  if (!el || !_source) return;
+  const isMF = _source.name === 'ModelForge';
+  const offline = _source.reachable === false;
+  let text = _source.name || '官方源';
+  if (isMF && _source.overlay) text = 'ModelForge · 混合源';
+  if (offline) text += '（离线）';
+  el.textContent = text;
+  el.title = _source.url || '';
+  el.classList.remove('hidden', 'is-modelforge', 'is-offline');
+  if (offline) {
+    el.classList.add('is-offline');
+  } else if (isMF) {
+    el.classList.add('is-modelforge');
+  }
+}
+
+function _sourcePillHTML(t) {
+  return t && t.source === 'modelforge' ? '<span class="ver-source-pill">MF</span>' : '';
 }
 
 async function _loadStatuses() {
@@ -433,6 +458,7 @@ function _svcRowHTML({ item, id: driverId, s, latestTag, currentTag, installedTa
       const ch = _channelLabel(t.channel);
       return `<div class="svc-ver-opt${isCurrent ? ' current' : ''}" data-driver-id="${id}" data-full-image="${_escAttr(fullImg)}" data-tag="${_escAttr(t.tag)}" data-label="${label}" data-channel="${_escAttr(t.channel)}">
         <span class="svc-ver-tag">${_escHTML(t.tag)}</span>
+        ${_sourcePillHTML(t)}
         ${ch ? `<span class="svc-ver-channel">${ch}</span>` : ''}
         ${isCurrent ? '<span class="svc-ver-badge">当前</span>' : ''}
       </div>`;
@@ -606,6 +632,7 @@ function _mpCardHTML(item) {
     const ch = _channelLabel(t.channel);
     return `<div class="mp-version-opt" data-driver-id="${driverId}" data-full-image="${fullImg}" data-tag="${t.tag}" data-label="${label}" data-channel="${t.channel || ''}">
       <span class="mp-version-tag">${t.tag}</span>
+      ${_sourcePillHTML(t)}
       ${ch ? `<span class="svc-ver-channel">${ch}</span>` : ''}
       ${_archBadgeHTML(t)}
       ${t.created ? `<span class="mp-version-date">${t.created.replace(/\s+\d{2}:\d{2}$/, '')}</span>` : ''}
