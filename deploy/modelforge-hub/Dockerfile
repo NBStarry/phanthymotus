@@ -1,4 +1,5 @@
-FROM python:3.11-slim
+ARG PYTHON_BASE_IMAGE=mirror.ccs.tencentyun.com/library/python:3.11-slim
+FROM ${PYTHON_BASE_IMAGE}
 WORKDIR /app
 ARG PYPI_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple/
 COPY requirements.txt ./

@@ -1,6 +1,10 @@
 services:
   modelforge-hub:
-    build: .
+    build:
+      context: .
+      args:
+        PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:-mirror.ccs.tencentyun.com/library/python:3.11-slim}
+        PYPI_MIRROR: ${PYPI_MIRROR:-https://pypi.tuna.tsinghua.edu.cn/simple/}
     ports:
       - '0.0.0.0:${MODELFORGE_PORT:-290}:290'
     volumes:
