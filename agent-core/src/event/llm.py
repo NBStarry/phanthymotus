@@ -3140,7 +3140,10 @@ class Event:
                 _dispatch_ok = True
                 await _push_tool_call_activity(name, _public_args, is_user_facing=_is_user_facing)
 
-                if chat_only_turn:
+                if name.startswith('mcp__') and '_injected_instance_id' in args:
+                    _dispatch_ok = False
+                    result = mcp_client.ToolCallError('Error: _injected_instance_id is reserved for canvas bindings.')
+                elif chat_only_turn:
                     result = await chat_only.dispatch(name, args, trigger_event)
                 elif tool_restricted and not _restricted_channel_tool_allowed(name, bot_restricted=bot_restricted):
                     _dispatch_ok = False
@@ -3214,9 +3217,9 @@ class Event:
                     else:
                         args['_trace_id'] = _trace_id
                         args['_cancel_event'] = cancel_event
-                        # Inject instance_id from canvas binding (multiInstance tools need it)
+                        # Keep the canvas binding distinct from a model-supplied instance_id.
                         if name in self._bound_instance_ids and 'instance_id' not in args:
-                            args['instance_id'] = self._bound_instance_ids[name]
+                            args['_injected_instance_id'] = self._bound_instance_ids[name]
                         if name != 'mcp__channel__channel_reply' and _is_utterance(name):
                             # 回声规则要知道机器人正在说哪句话（见 collector.note_robot_speech）。
                             # channel_reply 是发到消息平台的字，不出声，不算。

@@ -7,20 +7,23 @@ ARG PYPI_MIRROR
 # --retry survives the transient TLS drops this network path has hit more than
 # once (curl exit 56 / HTTP2 stream errors) — retrying the whole RUN restarts
 # the ffmpeg apt install too, which is the expensive part.
-# The docker CLI binary is mirrored to COS (same pattern unitree/g1 uses for
-# cyclonedds) rather than Tsinghua's mirror, which was the more frequent
-# offender. The compose plugin is proxied through ghfast.top (same GitHub
-# mirror already used in perception/Dockerfile.jetson).
-ARG DOCKER_CLI_URL=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/docker-27.5.1-aarch64.tgz
-RUN apt-get -o Acquire::AllowInsecureRepositories=true update && \
+# Keep the existing ARM64 COS mirror; use Docker's static archive on x86_64.
+ARG TARGETARCH
+ARG DOCKER_CLI_URL
+RUN case "${TARGETARCH:-$(uname -m)}" in \
+        arm64|aarch64) arch=aarch64; cli_url=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/docker-27.5.1-aarch64.tgz ;; \
+        amd64|x86_64) arch=x86_64; cli_url=https://download.docker.com/linux/static/stable/x86_64/docker-27.5.1.tgz ;; \
+        *) echo 'Unsupported architecture for Docker CLI and Compose' >&2; exit 1 ;; \
+    esac && \
+    apt-get -o Acquire::AllowInsecureRepositories=true update && \
     apt-get install -y --no-install-recommends --allow-unauthenticated \
         python3-pip python3-dbus ffmpeg curl && \
     curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused --retry-max-time 60 \
-        ${DOCKER_CLI_URL} \
+        "${DOCKER_CLI_URL:-${cli_url}}" \
         | tar -xz --strip-components=1 -C /usr/local/bin/ docker/docker && \
     mkdir -p /usr/local/lib/docker/cli-plugins && \
     curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused --retry-max-time 60 \
-        https://ghfast.top/https://github.com/docker/compose/releases/download/v2.37.0/docker-compose-linux-aarch64 \
+        "https://ghfast.top/https://github.com/docker/compose/releases/download/v2.37.0/docker-compose-linux-${arch}" \
         -o /usr/local/lib/docker/cli-plugins/docker-compose && \
     chmod +x /usr/local/lib/docker/cli-plugins/docker-compose && \
     rm -rf /var/lib/apt/lists/*

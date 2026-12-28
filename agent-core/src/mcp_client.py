@@ -1042,6 +1042,11 @@ async def call_tool(full_name: str, args: dict) -> str:
     if not info:
         return ToolCallError(f'MCP {mcp_id} 未注册')
 
+    # Internal and peer transports bypass the HTTP schema check below.
+    injected_instance_id = args.pop('_injected_instance_id', None)
+    if injected_instance_id is not None and info.get('transport') in ('internal', 'peer'):
+        args.setdefault('instance_id', injected_instance_id)
+
     # Internal tools (agentcore) — dispatch locally
     if info.get('transport') == 'internal':
         return await _dispatch_internal(mcp_id, tool_name, args)
@@ -1062,11 +1067,9 @@ async def call_tool(full_name: str, args: dict) -> str:
     else:
         timeout = aiohttp.ClientTimeout(total=30)
 
-    # ── ACP: 提取内部控制参数（不送给 driver）──────────────────────────────────
+    # ── ACP: 取消信号仅供本地使用，追踪 ID 在校验后转交 driver ───────────────
     cancel_event = args.pop('_cancel_event', None)
     trace_id = args.pop('_trace_id', None)
-    if trace_id:
-        args['_trace_id'] = trace_id  # _trace_id 保留给 driver（driver 需要）
 
     # ── 文件参数：本地路径 → 目标服务内的路径 ──────────────────────────────
     # Runs before validation, because the value the LLM supplied is a path in
@@ -1089,14 +1092,27 @@ async def call_tool(full_name: str, args: dict) -> str:
 
     # ── 参数校验：按工具声明的 inputSchema 验证 LLM 生成的参数 ──────────────
     if input_schema:
+        # Only framework metadata is optional in the schema, never caller arguments.
+        validate_args = dict(args)
+        props = input_schema.get('properties') if isinstance(input_schema, dict) else None
+        if isinstance(props, dict):
+            if trace_id is not None and '_trace_id' in props:
+                validate_args['_trace_id'] = trace_id
+            if injected_instance_id is not None and 'instance_id' in props:
+                validate_args.setdefault('instance_id', injected_instance_id)
         try:
-            jsonschema.validate(instance=args, schema=input_schema)
+            jsonschema.validate(instance=validate_args, schema=input_schema)
         except jsonschema.ValidationError as ve:
             msg = f'参数校验失败: {ve.message}'
             if ve.schema_path:
                 msg += f' (schema path: {"/".join(str(p) for p in ve.schema_path)})'
             print(f'[mcp] {full_name} validation error: {msg}')
             return ToolCallError(msg)
+
+    if trace_id is not None:
+        args['_trace_id'] = trace_id
+    if injected_instance_id is not None:
+        args.setdefault('instance_id', injected_instance_id)
 
     # Auto-config: start 前自动 apply 已保存的 config
     action = args.get('action')
