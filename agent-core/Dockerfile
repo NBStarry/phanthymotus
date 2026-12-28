@@ -1,7 +1,6 @@
 ARG PYPI_MIRROR=https://pypi.org/simple/
 ARG ROS_BASE_IMAGE=bj-warehouse.tencentcloudcr.com/phanthy-motus/ros-base:latest
 FROM ${ROS_BASE_IMAGE}
-ARG PYPI_MIRROR
 
 # Both apt-get updates in this stage use the same source files.
 ARG APT_MIRROR=""
@@ -12,32 +11,38 @@ RUN set -e; if [ -n "${APT_MIRROR}" ]; then \
         done; \
     fi
 
-# Install ffmpeg + docker CLI + compose plugin (static binaries, avoid apt docker.io QEMU segfault).
-# --retry survives the transient TLS drops this network path has hit more than
-# once (curl exit 56 / HTTP2 stream errors) — retrying the whole RUN restarts
-# the ffmpeg apt install too, which is the expensive part.
-# Keep the existing ARM64 COS mirror; use Docker's static archive on x86_64.
+# Cache ffmpeg independently of Docker download failures and URL overrides.
+RUN apt-get -o Acquire::AllowInsecureRepositories=true update && \
+    apt-get install -y --no-install-recommends --allow-unauthenticated \
+        python3-pip python3-dbus ffmpeg curl && \
+    rm -rf /var/lib/apt/lists/*
+
+# Static binaries avoid the apt docker.io QEMU segfault.
 ARG TARGETARCH
 ARG DOCKER_CLI_URL
-RUN case "${TARGETARCH:-$(uname -m)}" in \
+ARG DOCKER_COMPOSE_URL=""
+RUN set -e; \
+    download() { curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused --retry-max-time 60 -o "$2" -- "$1"; }; \
+    case "${TARGETARCH:-$(uname -m)}" in \
         arm64|aarch64) arch=aarch64; cli_url=https://agi-phanthy-dev-1252788780.cos.ap-beijing.myqcloud.com/public/docker-27.5.1-aarch64.tgz ;; \
         amd64|x86_64) arch=x86_64; cli_url=https://download.docker.com/linux/static/stable/x86_64/docker-27.5.1.tgz ;; \
         *) echo 'Unsupported architecture for Docker CLI and Compose' >&2; exit 1 ;; \
-    esac && \
-    apt-get -o Acquire::AllowInsecureRepositories=true update && \
-    apt-get install -y --no-install-recommends --allow-unauthenticated \
-        python3-pip python3-dbus ffmpeg curl && \
-    curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused --retry-max-time 60 \
-        "${DOCKER_CLI_URL:-${cli_url}}" \
-        | tar -xz --strip-components=1 -C /usr/local/bin/ docker/docker && \
-    mkdir -p /usr/local/lib/docker/cli-plugins && \
-    curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused --retry-max-time 60 \
-        "https://ghfast.top/https://github.com/docker/compose/releases/download/v2.37.0/docker-compose-linux-${arch}" \
-        -o /usr/local/lib/docker/cli-plugins/docker-compose && \
-    chmod +x /usr/local/lib/docker/cli-plugins/docker-compose && \
-    rm -rf /var/lib/apt/lists/*
+    esac; \
+    download "${DOCKER_CLI_URL:-${cli_url}}" /tmp/docker-cli.tgz; \
+    tar -xzf /tmp/docker-cli.tgz --strip-components=1 -C /usr/local/bin/ docker/docker; \
+    rm /tmp/docker-cli.tgz; \
+    mkdir -p /usr/local/lib/docker/cli-plugins; \
+    plugin=/usr/local/lib/docker/cli-plugins/docker-compose; \
+    if [ -n "${DOCKER_COMPOSE_URL}" ]; then \
+        download "${DOCKER_COMPOSE_URL}" "$plugin"; \
+    else \
+        direct_url="https://github.com/docker/compose/releases/download/v2.37.0/docker-compose-linux-${arch}"; \
+        download "$direct_url" "$plugin" || download "https://ghfast.top/${direct_url}" "$plugin"; \
+    fi; \
+    chmod +x "$plugin"
 
 # Install uv
+ARG PYPI_MIRROR
 RUN pip3 install --no-cache-dir -i ${PYPI_MIRROR} uv
 
 WORKDIR /work

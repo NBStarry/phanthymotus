@@ -64,10 +64,19 @@ if ${PUSH} && [[ -n ${REGISTRY_USER:-} && -n ${REGISTRY_PASSWORD:-} ]]; then
     printf '%s\n' "${REGISTRY_PASSWORD}" | docker login "${REGISTRY}" -u "${REGISTRY_USER}" --password-stdin
 fi
 
-docker build --platform "linux/${ARCH}" \
-    --build-arg "PYPI_MIRROR=${PYPI_MIRROR}" \
-    --build-arg "APT_MIRROR=${APT_MIRROR:-}" \
-    --build-arg "IMAGE_TAG=${TAG}" \
+build_args=(
+    --build-arg "PYPI_MIRROR=${PYPI_MIRROR}"
+    --build-arg "APT_MIRROR=${APT_MIRROR:-}"
+    --build-arg "IMAGE_TAG=${TAG}"
+)
+if [[ -n ${DOCKER_CLI_URL:-} ]]; then
+    build_args+=(--build-arg "DOCKER_CLI_URL=${DOCKER_CLI_URL}")
+fi
+if [[ -n ${DOCKER_COMPOSE_URL:-} ]]; then
+    build_args+=(--build-arg "DOCKER_COMPOSE_URL=${DOCKER_COMPOSE_URL}")
+fi
+
+docker build --platform "linux/${ARCH}" "${build_args[@]}" \
     --tag "${IMAGE}" "${REPO_ROOT}/agent-core"
 
 if ${PUSH}; then
