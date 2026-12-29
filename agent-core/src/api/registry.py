@@ -14,7 +14,7 @@ import fastapi
 
 router = fastapi.APIRouter(prefix='/registry', tags=['registry'])
 
-RESOURCE_CENTER_URL = os.environ.get('RESOURCE_CENTER_URL', 'http://101.42.38.5:290').rstrip('/')
+RESOURCE_CENTER_URL = os.environ.get('RESOURCE_CENTER_URL', 'http://10.100.121.226:59290').rstrip('/')
 
 # Service categories, in display order. A catalog item whose category is not in
 # this tuple is dropped — adding a new kind of service means adding it here.

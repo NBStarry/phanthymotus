@@ -16,7 +16,7 @@ OFFICIAL = 'https://motus.phanthy.com'
 
 def test_default_and_overridden_resource_center(monkeypatch):
     monkeypatch.delenv('RESOURCE_CENTER_URL', raising=False)
-    assert runpy.run_path(registry.__file__)['RESOURCE_CENTER_URL'] == 'http://101.42.38.5:290'
+    assert runpy.run_path(registry.__file__)['RESOURCE_CENTER_URL'] == 'http://10.100.121.226:59290'
     monkeypatch.setenv('RESOURCE_CENTER_URL', HUB + '/')
     assert runpy.run_path(registry.__file__)['RESOURCE_CENTER_URL'] == HUB
 

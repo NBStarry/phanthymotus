@@ -14,7 +14,7 @@ services:
       - DB_PATH=/work/resource/data.db
       - COMPOSE_DIR=/opt/phanthy-motus
       - CONTAINER_NAME=phanthy-motus-agent-core-1
-      - RESOURCE_CENTER_URL=${RESOURCE_CENTER_URL:-http://101.42.38.5:290}
+      - RESOURCE_CENTER_URL=${RESOURCE_CENTER_URL:-http://10.100.121.226:59290}
       # 所有机器人共用 domain 42：内部 DDS 被 dds-local.xml 锁在 loopback，
       # 各机器人互相看不见，因此不需要按机分配唯一编号。
       - ROS_DOMAIN_ID=42
