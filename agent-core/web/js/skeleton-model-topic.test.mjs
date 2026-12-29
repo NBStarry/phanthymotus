@@ -81,3 +81,45 @@ test('without a topic the model request keeps the old empty arguments', async ()
   assert.deepEqual(calls[0].body, { tool: 'model', arguments: {} });
   assert.equal(renderer.urdf, '<robot name="stub"/>');
 });
+
+test('retries with empty arguments when a strict driver rejects topic', async () => {
+  const calls = [];
+  const context = {
+    console,
+    encodeURIComponent,
+    fetch: async (url, options) => {
+      const body = JSON.parse(options.body);
+      calls.push({ url, body });
+      if (body.arguments && 'topic' in body.arguments) {
+        return {
+          ok: true,
+          json: async () => ({
+            code: 500,
+            message: 'Only action and Core instance_id/_trace_id metadata are accepted',
+          }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          code: 200,
+          data: [{ text: JSON.stringify({ urdf: '<robot name="tron2"/>' }) }],
+        }),
+      };
+    },
+  };
+  const method = runInNewContext(`({ ${methodSource('_loadModel')} })`, context)._loadModel;
+  const renderer = {
+    _setModelStatus() {},
+    _parseAndBuild(urdf) { this.urdf = urdf; },
+    _buildFallbackSkeleton() { this.fallback = true; },
+    _buildQuadrupedSkeleton() { this.quadruped = true; },
+  };
+  await method.call(renderer, 'mcp-1791624216', '/limx_tron2/state/joints');
+
+  assert.deepEqual(calls.map(c => c.body), [
+    { tool: 'model', arguments: { topic: '/limx_tron2/state/joints' } },
+    { tool: 'model', arguments: {} },
+  ]);
+  assert.equal(renderer.urdf, '<robot name="tron2"/>');
+});

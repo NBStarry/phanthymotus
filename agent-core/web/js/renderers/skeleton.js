@@ -125,17 +125,26 @@ export const SkeletonRenderer = {
     }
     this._setModelStatus('正在加载机器人模型…');
     try {
-      const res = await fetch(`/api/mcp/${encodeURIComponent(mcpId)}/call`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        // The panel's topic identifies the card that is asking. One driver can
-        // serve several cards, each with its own model.
-        body: JSON.stringify({ tool: 'model', arguments: topicPath ? { topic: topicPath } : {} }),
-        signal,
-      });
-      const json = await res.json();
+      const requestModel = async args => {
+        const res = await fetch(`/api/mcp/${encodeURIComponent(mcpId)}/call`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          // The panel's topic identifies the card that is asking. One driver can
+          // serve several cards, each with its own model.
+          body: JSON.stringify({ tool: 'model', arguments: args }),
+          signal,
+        });
+        const json = await res.json();
+        return { res, json };
+      };
+      const failed = (r, j) => r.ok === false || (j.code !== undefined && j.code !== 200) || j.result?.isError;
+      let { res, json } = await requestModel(topicPath ? { topic: topicPath } : {});
       if (signal?.aborted) return;
-      if (res.ok === false || (json.code !== undefined && json.code !== 200) || json.result?.isError) {
+      if (failed(res, json) && topicPath) {
+        ({ res, json } = await requestModel({}));
+        if (signal?.aborted) return;
+      }
+      if (failed(res, json)) {
         this._setModelStatus('无法从此驱动加载机器人模型，请检查驱动是否在线并提供 model');
         return;
       }
