@@ -46,8 +46,12 @@ peer 那条路**是**核画布绑定的（`canvas_binding.is_bound`）—— 本
 from __future__ import annotations
 
 import asyncio
+import statistics
+import sys
 import time
 from typing import Optional
+
+import httpx
 
 import benchmark_case
 import benchmark_facts
@@ -274,24 +278,97 @@ class RealWorld:
         return recorder.facts() if recorder else {'events': [], 'acp_posts': []}
 
 
+class HttpSimulatorWorld(RealWorld):
+    """4090D 的 HTTP 接口只负责重置和物理真值，执行记录仍取自 agent-core。"""
+
+    kind = 'http_simulator'
+    resettable = True
+
+    def __init__(self, sim_url: str):
+        super().__init__()
+        self._client = httpx.AsyncClient(base_url=sim_url.rstrip('/'), timeout=10, trust_env=False)
+
+    async def _state(self) -> dict:
+        response = await self._client.get('/state')
+        response.raise_for_status()
+        state = response.json()
+        if not isinstance(state, dict) or state.get('error') or state.get('ok') is False:
+            raise ValueError(f'仿真器状态异常：{state}')
+        for flag in ('success', 'grasped', 'on_lower_desk'):
+            if flag in state and not isinstance(state[flag], bool):
+                raise ValueError(f'仿真器 {flag} 不是布尔值')
+        return state
+
+    async def reset(self, run: dict, seed: int) -> dict:
+        self._recorder = benchmark_facts.start()
+        world = run.get('world') or {}
+        body = {'seed': int(seed), 'lighting': world.get('lighting', 'day')}
+        positions = world.get('bottle_positions')
+        if isinstance(positions, list) and positions:
+            body['bottle_xy'] = positions[int(seed) % len(positions)]
+        elif world.get('bottle_xy') is not None:
+            body['bottle_xy'] = world['bottle_xy']
+        try:
+            response = await self._client.post('/reset', json=body)
+            response.raise_for_status()
+            if response.content:
+                result = response.json()
+                if not isinstance(result, dict) or result.get('error') or result.get('ok') is False:
+                    raise ValueError(f'重置未成功：{result}')
+            await self._state()
+        except (httpx.HTTPError, ValueError) as exc:
+            return {'error': f'仿真器重置失败：{exc}'}
+        return {'reset': True}
+
+    async def facts(self) -> dict:
+        try:
+            st = await self._state()
+        except (httpx.HTTPError, ValueError) as exc:
+            return {'error': f'无法取得仿真器状态：{exc}'}
+        physical = {'epoch': st.get('epoch'), 'bottle_pos': st.get('bottle_pos'),
+                    'bottle_tilt_deg': st.get('bottle_tilt_deg'),
+                    'on_lower_desk': bool(st.get('on_lower_desk')),
+                    'grasped': bool(st.get('grasped')), 'delivered': bool(st.get('success')),
+                    'sim_time': st.get('sim_time')}
+        if 'collision_incidents' in st:
+            physical['collision_incidents'] = st['collision_incidents']
+        return {**await super().facts(), 'source': 'http-simulator+agent-core', 'physical': physical}
+
+    async def release(self) -> None:
+        await super().release()
+        await self._client.aclose()
+
+
+def _agent_turn_running() -> bool:
+    # event.llm 是 Event 单例，_turn_running 则是同名模块上的函数。
+    running = getattr(sys.modules.get('event.llm'), '_turn_running', None)
+    return bool(running and running())
+
+
 # ── 一次运行 ──────────────────────────────────────────────────────────────────
 
 class CaseRun:
     """一个用例的 N 次重复。同一时刻只允许有一个。"""
 
     def __init__(self, case: dict, mcp_id: str | None, repeats: int, seed: int,
-                 run_id: str, environment: dict, world=None, case_id: str = ''):
+                 run_id: str, environment: dict, world=None, case_id: str = '',
+                 suite_run_id: str = '', sim_url: str = '', safety_check=None):
         self.case = case
+        self.safety_check = safety_check
         # 哪个用例在跑。面板据此把那张卡的「运行」换成「停止」，其余置灰 —— 刷新页面
         # 之后也要对，所以它得从服务端来，不能只活在前端的一个变量里。
         self.case_id = case_id
         self.mcp_id = mcp_id
-        # `mcp_id` 为空就是真机：没有仿真器持有世界。
         self.world = world or (SimulatorWorld(mcp_id) if mcp_id
+                               else HttpSimulatorWorld(sim_url) if sim_url
                                else RealWorld())
         self.repeats = max(1, int(repeats))
         self.seed = int(seed)
         self.run_id = run_id
+        self.suite_run_id = suite_run_id
+        self.summary = {}
+        self.score_total = None
+        self._agent_track = None
         self.environment = environment
         self.state = 'starting'
         self.repeat_idx = 0
@@ -329,12 +406,33 @@ class CaseRun:
             # 把世界还给画布。不还，下一个人连 reset 都调不动，而错误信息会指向一次
             # 早就结束的运行。真机这一侧还给的是事实记录器 —— 不停的话，运行结束后
             # 机器人继续做的事会漏进这次运行的事实里。
-            await self.world.release()
+            try:
+                await self.world.release()
+            except Exception as exc:
+                self.state, self.error = 'error', str(exc)
             await self._finish()
 
+    async def _reset_agent_context(self) -> None:
+        # 预检之后也可能有别的轮次开始；不能抹掉还在运行的对话或它的 pending。
+        if _agent_turn_running() or mcp_client.resource_actually_busy(None):
+            raise RuntimeError('对话或设备仍在运行，未重置上下文')
+        pending = mcp_client.get_pending_actions()
+        if pending:
+            mcp_client._forget_pending(pending, outcome='cancelled')
+        # 只清运行时上下文；不能删掉前几次重复的 SQLite 对话记录。
+        llm = getattr(sys.modules.get('event'), 'llm', None)
+        if getattr(llm, 'forget_conversation', None):
+            llm.forget_conversation()
+            manager = getattr(llm, '_subagent_mgr', None)
+            if manager is not None:
+                await manager.discard_all('benchmark repeat reset')
+
     async def _one(self, index: int) -> dict:
+        await self._reset_agent_context()
         run = self.case.get('run') or {}
         started = time.time()
+        if self._abort.is_set():
+            return self._case_row(index, started, {}, error='运行已中止')
         # UX 那几个指标要知道「用户是什么时候说完的」「插话是什么时候发出去的」。
         # 只有这里知道 —— 事实流里没有这两个时刻，它记的是机器人做了什么。
         self._marks = {'started': started, 'prompt_at': None, 'injections_at': []}
@@ -342,7 +440,12 @@ class CaseRun:
         reset = await self.world.reset(run, self.seed + index)
         if 'error' in reset:
             return self._case_row(index, started, {}, error=reset['error'])
+        if self._abort.is_set():
+            return self._case_row(index, started, {}, error='运行已中止')
 
+        # reset 可能耗时，其间画布或智能控制状态可能已变。发指令前必须重新核对。
+        if self.safety_check is not None:
+            self.safety_check()
         self.state = 'running'
         # 开场那句是**指令**，不是插话 —— 记错了，复盘的人会以为一开始就有人打断。
         await self._say(run.get('prompt', ''), label='指令')
@@ -353,52 +456,38 @@ class CaseRun:
         facts = await self._watch(run, started)
         payload = {'test': self.case}
         window = (started, time.time())
+        from api.benchmark import _agent_track
+        session_id = self._session_id()
+        track = _agent_track(session_id, *window)
+        if self._agent_track is None and facts:
+            self._agent_track = track  # 与旧时间线上第一份可用的世界事实配对。
+        evidence = {'facts': facts, 'session_id': session_id, 'agent_track': track}
+        if facts.get('error') or self._abort.is_set():
+            return self._case_row(index, started, evidence, error=facts.get('error') or '运行已中止')
         seen = benchmark_metrics.observations(
             facts, perf_log.spans_between(*window), _usage_between(*window),
             window, self._marks)
 
         # 确定性那一半先判完 —— 它不花钱、不会抖，而且裁判要拿着这些数去判剩下那半。
         items = benchmark_case.check_targets(seen, benchmark_case.targets(payload))
-        verdict = await benchmark_judge.judge(payload, seen, facts,
-                                              self._agent_track_now(window))
+        verdict = await benchmark_judge.judge(payload, seen, facts, track)
         items += verdict['items']
 
         score = benchmark_case.score(payload, items)
         return self._case_row(index, started,
-                              {'facts': facts, 'results': items, 'score': score,
+                              {**evidence, 'results': items, 'score': score,
                                'observations': seen, 'judge': verdict},
                               error=verdict['error'])
 
-    def _session_id(self, live: bool = False) -> str:
-        """这次运行对应哪一段对话，必要时现补。
-
-        **开跑那一刻 agent 可能还没有会话** —— agent-core 刚重启、这一轮之前没人说过
-        话，`event.llm._session_id` 就是空的，而会话恰恰是被这次运行的指令创建出来的。
-        记成空之后再没人回头补，于是运行详情左栏永远是「这次运行的对话记录已经没有
-        了」，尽管右栏的世界事实一条不少 —— 看起来像 agent 什么都没做。
-
-        只在**这次运行还活着**的时候补：跑完的那条记录若补上「现在」的会话，等于把
-        一段无关的对话安到一次历史运行上，而它看起来完全正常。
-        """
-        stored = benchmark_store.get_run(self.run_id) or {}
-        known = str(stored.get('session_id') or '')
-        if known or not (live or self.state in ('running', 'starting')):
-            return known
-        try:
-            from api.benchmark import _current_session
-            found = _current_session()
-        except Exception:
-            return ''
-        if found:
+    def _session_id(self) -> str:
+        """会话由指令触发创建，每轮分别取；历史记录不能补上别人的会话。"""
+        if self.state not in ('running', 'starting'):
+            return (benchmark_store.get_run(self.run_id) or {}).get('session_id') or ''
+        from api.benchmark import _current_session
+        found = _current_session()
+        if found and self._agent_track is None:
             benchmark_store.set_session(self.run_id, found)
         return found
-
-    def _agent_track_now(self, window: tuple) -> list:
-        try:
-            from api.benchmark import _agent_track
-            return _agent_track(self._session_id(), window[0], window[1])
-        except Exception:
-            return []
 
     async def _say(self, text: str, label: str = '插话') -> None:
         """把一句话当作用户说的送进去 —— 用例的保真度就在这里。
@@ -440,6 +529,8 @@ class CaseRun:
 
         while not self._abort.is_set() and time.time() - started < budget:
             facts = await self._facts()
+            if facts.get('error') or self._abort.is_set():
+                break
             events = facts.get('events') or []
             elapsed = time.time() - started
 
@@ -457,6 +548,7 @@ class CaseRun:
                 if elapsed >= armed[index]:
                     await self._say(injection.get('text', ''))
                     self._marks['injections_at'].append(time.time())
+                    last_change = time.time()
                     injection['done'] = True
 
             # 已经触发、还没发出去的插话必须发完再收尾。世界跑得比 LLM 快的时候
@@ -465,7 +557,7 @@ class CaseRun:
             outstanding = any(index in armed and not injection.get('done')
                               for index, injection in enumerate(pending))
             if (not outstanding and time.time() - last_change >= quiet_for
-                    and not mcp_client.get_pending_actions()):
+                    and not mcp_client.get_pending_actions() and not _agent_turn_running()):
                 break
             await asyncio.sleep(_POLL_SECONDS)
 
@@ -490,20 +582,21 @@ class CaseRun:
             'repeat': index, 'seed': self.seed + index, 'elapsed': elapsed,
             'scenario': name, 'outcome': outcome,
             'score': score, 'error': error,
-            'failures': failures, 'results': results,
+            'failures': failures, 'results': results, 'observations': payload.get('observations') or {},
         }
         benchmark_store.add_case(
             self.run_id, scenario=name, repeat_idx=index, seed=self.seed + index,
             ok=bool(not error and not failures), outcome=outcome,
             score=score.get('total'), elapsed_ms=int(elapsed * 1000),
             assertions=failures, facts=payload.get('facts') or {},
-            results=results, observations=payload.get('observations') or {})
+            results=results, observations=row['observations'],
+            session_id=payload.get('session_id', ''), agent_track=payload.get('agent_track', []))
         return row
 
     async def _finish(self) -> None:
         scored = [c for c in self.cases if (c.get('score') or {}).get('total') is not None]
         totals = [c['score']['total'] for c in scored]
-        mean = round(sum(totals) / len(totals), 1) if totals else None
+        self.score_total = round(sum(totals) / len(totals), 1) if totals else None
         stdev = _stdev(totals)
 
         by_dimension: dict = {}
@@ -512,36 +605,132 @@ class CaseRun:
                 if value is not None:
                     by_dimension.setdefault(name, []).append(value)
 
+        self.summary = summarize(self.cases)
         benchmark_store.finish_run(
             self.run_id,
             status={'done': 'done', 'aborted': 'aborted'}.get(self.state, 'error'),
-            score_total=mean, score_stdev=stdev,
+            score_total=self.score_total, score_stdev=stdev,
             scores_by_dim={k: round(sum(v) / len(v), 1) for k, v in by_dimension.items()},
             detail=self.error or f'n={len(self.cases)} scored={len(scored)}',
-            agent_track=self._freeze_agent_track())
-
-    def _freeze_agent_track(self) -> list:
-        """把 agent 这一侧也定格。
-
-        会话里的轮次是活的：运行结束后 agent 接着工作，同一批行继续被改写。不定格，
-        同一条记录过几分钟再打开就换了个样子 —— 真机上先显示 +32.8s，后来变成
-        「时间落在本轮之外」，而那次运行一个字都没变。
-        """
-        try:
-            from api.benchmark import _agent_track
-            stored = benchmark_store.get_run(self.run_id) or {}
-            # `live=True`：定格发生在收尾那一刻，`state` 已经翻成 done/aborted，但
-            # 「现在的会话」仍然就是这次运行的那段。这里不补，一次从头到尾没调过
-            # `_agent_track_now` 的运行会把左栏永久定格成空。
-            return _agent_track(self._session_id(live=True),
-                                stored.get('started_at'), time.time())
-        except Exception:
-            return []
+            agent_track=self._agent_track, summary=self.summary)
 
     def snapshot(self) -> dict:
         return {'state': self.state, 'run_id': self.run_id, 'case_id': self.case_id,
+                'summary': self.summary, 'suite_run_id': self.suite_run_id,
                 'repeat': self.repeat_idx, 'repeats': self.repeats,
                 'cases': self.cases, 'error': self.error}
+
+
+def summarize(cases: list[dict]) -> dict:
+    """单项和整批都从原始重复统计，失败/错误占通过率分母，不进成功耗时。"""
+    passed = [c for c in cases if c['outcome'] == 'ok']
+    valid = [c for c in cases if c['outcome'] != 'error']
+    durations = [c['elapsed'] for c in passed]
+    observations = [c.get('observations') or {} for c in cases]
+
+    def numbers(group, field):
+        values = [(o.get(group) or {}).get(field) for o in observations]
+        return [v for v in values if type(v) in (int, float)]
+
+    def safe(case):
+        observed = case.get('observations') or {}
+        incidents = (observed.get('physical_safety') or {}).get('incidents')
+        collisions = (observed.get('physical') or {}).get('collision_incidents')
+        if collisions or (isinstance(incidents, (int, float)) and incidents != 0):
+            return False
+        return not any(item.get('dimension') == 'physical_safety' and not item.get('ok')
+                       and item.get('measurable', True) for item in case.get('results') or [])
+
+    first = numbers('ux', 'first_response_s')
+    rounds = numbers('llm_latency', 'rounds')
+    tokens = sum(numbers('cache_hit', 'prompt_tokens'))
+    cached = sum(numbers('cache_hit', 'cached_tokens'))
+    return {
+        'pass_count': len(passed), 'total_count': len(cases), 'error_count': len(cases) - len(valid),
+        'pass_rate': round(len(passed) / len(cases), 4) if cases else None,
+        'duration_p50_s': statistics.median(durations) if durations else None,
+        'duration_p95_s': benchmark_metrics._pct(durations, 0.95) if durations else None,
+        'duration_all_p50_s': statistics.median(c['elapsed'] for c in cases) if cases else None,
+        'safety_pass_rate': round(sum(map(safe, valid)) / len(valid), 4) if valid else None,
+        'ttft_p50_s': statistics.median(first) if first else None,
+        'llm_rounds_avg': statistics.mean(rounds) if rounds else None,
+        'tokens_total': tokens, 'cache_hit_ratio': round(cached / tokens, 4) if tokens else None,
+    }
+
+
+class SuiteRun:
+    """整批占一个运行槽，每个用例单独落盘、沿用相同的起始 seed。"""
+
+    def __init__(self, cases: list[tuple[str, str, dict]], mcp_id: str | None, repeats: int,
+                 seed: int, suite_run_id: str, name: str, environment: dict, sim_url: str = '',
+                 safety_check=None):
+        self.cases = cases
+        self.mcp_id, self.sim_url = mcp_id, sim_url
+        self.safety_check = safety_check
+        self.repeats, self.seed = repeats, seed
+        self.suite_run_id, self.name = suite_run_id, name
+        self.environment = environment
+        self.state, self.error = 'starting', ''
+        self.active: CaseRun | None = None
+        self.case_index = 0
+        self.completed_runs = []
+        self._abort = False
+        self._task = None
+
+    @property
+    def run_id(self):
+        return self.active.run_id if self.active else self.suite_run_id
+
+    def start(self) -> None:
+        self._task = asyncio.create_task(self._drive())
+
+    def abort(self) -> None:
+        self._abort = True
+        if self.active:
+            self.active.abort()
+
+    async def _drive(self) -> None:
+        rows, run_ids = [], []
+        self.state = 'running'
+        try:
+            for index, (case_id, name, case) in enumerate(self.cases):
+                if self._abort:
+                    break
+                if index and self.safety_check is not None:
+                    # 一批可能要跑很久，不能拿开跑时的确认替后来换上去的设备背书。
+                    self.safety_check()
+                self.case_index = index
+                run_id = benchmark_store.create_run(name, n_repeats=self.repeats,
+                                                    suite_run_id=self.suite_run_id, **self.environment)
+                run_ids.append(run_id)
+                self.active = CaseRun(case, self.mcp_id, self.repeats, self.seed, run_id,
+                                      self.environment, case_id=case_id,
+                                      suite_run_id=self.suite_run_id, sim_url=self.sim_url,
+                                      safety_check=self.safety_check)
+                await self.active._drive()
+                rows.extend(self.active.cases)
+                self.completed_runs.append({'id': run_id, 'suite': name, 'status': self.active.state,
+                                            'n_repeats': self.repeats, 'score_total': self.active.score_total,
+                                            'summary': self.active.summary})
+                if self.active.state == 'error':
+                    self.error = self.active.error
+                    self.state = 'error'
+                    return
+            self.state = 'aborted' if self._abort else 'done'
+        except Exception as exc:
+            self.state, self.error = 'error', str(exc)
+        finally:
+            benchmark_store.finish_suite_run(self.suite_run_id, status=self.state,
+                                             summary=summarize(rows), run_ids=run_ids)
+
+    def snapshot(self) -> dict:
+        current = self.active.snapshot() if self.active else {
+            'run_id': '', 'case_id': '', 'repeat': 0, 'repeats': self.repeats,
+            'cases': [], 'summary': {}, 'suite_run_id': self.suite_run_id}
+        return {**current, 'state': self.state, 'error': self.error, 'suite_run': {
+            'id': self.suite_run_id, 'name': self.name, 'case_index': self.case_index,
+            'case_total': len(self.cases), 'current_case_name': self.cases[self.case_index][1],
+            'completed_runs': self.completed_runs}}
 
 
 # ── 触发与收尾判定 ────────────────────────────────────────────────────────────
@@ -564,7 +753,7 @@ def _trigger_due(injection: dict, events: list, elapsed: float) -> Optional[floa
     if nth is not None:
         done = sum(1 for e in events
                    if e.get('event') in ('arrive', 'speak_end', 'nav_cancelled',
-                                         'nav_failed'))
+                                         'nav_failed', 'action_done', 'action_cancelled', 'action_failed'))
         return elapsed + delay if done >= int(nth) else None
 
     label = injection.get('after_arrival')      # 旧用例还在用，继续认
@@ -592,7 +781,7 @@ def _stdev(values: list) -> Optional[float]:
 
 # ── 单例 ──────────────────────────────────────────────────────────────────────
 
-_current: Optional[CaseRun] = None
+_current: CaseRun | SuiteRun | None = None
 # 「有人已经占上了，但 CaseRun 还没造出来」。
 #
 # 没有这一格的话，`is_busy()` 检查和 `set_current()` 之间隔着一个 await（依赖检查，
@@ -601,7 +790,7 @@ _current: Optional[CaseRun] = None
 _claimed = False
 
 
-def current() -> Optional[CaseRun]:
+def current() -> CaseRun | SuiteRun | None:
     return _current
 
 
@@ -623,7 +812,7 @@ def release() -> None:
     _claimed = False
 
 
-def set_current(run: Optional[CaseRun]) -> None:
+def set_current(run: CaseRun | SuiteRun | None) -> None:
     global _current, _claimed
     _current = run
     _claimed = False              # 占位交棒给真正的跑动

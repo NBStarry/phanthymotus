@@ -39,9 +39,14 @@
 容器名都会变，而工具名是契约的一部分。
 """
 
+import json
 import os
 import platform
 import time
+from functools import partial
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
 
 import fastapi
 from fastapi import APIRouter, Query
@@ -181,6 +186,34 @@ async def current_case():
                 benchmark_case.requires({'test': payload}))}
 
 
+class BenchmarkConfig(BaseModel):
+    sim_url: str
+
+
+def _sim_url() -> str:
+    return config.main.get('benchmark_sim_url', os.environ.get('BENCHMARK_SIM_URL', '')).strip().rstrip('/')
+
+
+@router.get('/config')
+async def get_config():
+    return {'sim_url': _sim_url()}
+
+
+@router.put('/config')
+async def update_config(request: BenchmarkConfig):
+    url = request.sim_url.strip()
+    if url:
+        try:
+            parts = urlsplit(url)
+            if (not url.startswith(('http://', 'https://')) or not parts.hostname or any(c.isspace() for c in url)
+                    or parts.port == 0 or parts.username is not None or parts.query or parts.fragment):
+                raise ValueError
+        except ValueError:
+            raise fastapi.HTTPException(status_code=422, detail='请填写 HTTP(S) 仿真器地址，或留空') from None
+    config.main['benchmark_sim_url'] = url.rstrip('/')
+    return await get_config()
+
+
 @router.get('/available')
 async def available():
     """面板据此决定要不要出现 —— 现在恒为可用。
@@ -197,7 +230,7 @@ async def available():
     """
     mcp_id = find_simulator()
     import benchmark_runner
-    return {'available': True, 'mcp_id': mcp_id, 'simulator': mcp_id,
+    return {'available': True, 'mcp_id': mcp_id, 'simulator': mcp_id, 'sim_url': _sim_url(),
             # 这次运行会让什么动起来 —— **在点「运行」之前**就说。原先这份清单只在
             # 被拒绝的 409 里出现，于是面板在人做决定之前一个字都没提。
             'moving_cards': benchmark_runner.unsafe_cards(mcp_id),
@@ -272,6 +305,28 @@ async def market_cases(search: str = '', limit: int = Query(30, ge=1, le=50)):
         return {'cases': [], 'error': result.get('error', '连不上方案市场')}
     items = [s for s in (result.get('data') or []) if 'test' in (s.get('includes') or [])]
     return {'cases': items}
+
+
+class PresetRequest(BaseModel):
+    preset: Literal['tron2_frontdesk_v1']
+
+
+@router.post('/cases/import-preset')
+async def import_preset(request: PresetRequest):
+    import benchmark_case
+    path = Path(__file__).resolve().parents[2] / 'resource/benchmarks/tron2_frontdesk_suite_v1.json'
+    try:
+        preset = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        preset = benchmark_case.TRON2_FRONTDESK_V1
+    for item in preset['cases']:
+        problems = benchmark_case.validate(item['payload'])
+        if problems:
+            raise fastapi.HTTPException(status_code=422, detail='；'.join(problems))
+    ids = [benchmark_store.save_case(item['payload'], name=item['name'],
+                                     origin=f"preset:{request.preset}:{item['slug']}")
+           for item in preset['cases']]
+    return {'imported': len(ids), 'case_ids': ids, 'suite_name': preset['suite_name']}
 
 
 @router.get('/cases/{case_id}')
@@ -445,6 +500,14 @@ class CaseRunRequest(BaseModel):
     confirm_moving_cards: list[str] | None = None
 
 
+class SuiteRunRequest(BaseModel):
+    case_ids: list[str]
+    repeats: int = 10
+    seed: int = 0
+    suite_name: str = ''
+    confirm_moving_cards: list[str] | None = None
+
+
 def card_key(card: dict) -> str:
     """一张会动的卡片在确认清单里的身份。设备名会变（改个昵称就变），`mcpId` 不会。"""
     return f"{card.get('mcpId', '')}:{card.get('tool', '')}"
@@ -510,9 +573,18 @@ async def run_case(request: CaseRunRequest):
     四道门，顺序是有意的：有没有用例 → 用例本身合不合法 → 依赖齐不齐 → 画布上有没有
     真设备。每一道都给出不同的下一步动作，合成一个布尔就全丢了。
     """
-    import benchmark_case
+    return await _claim_and_start(request)
+
+
+@router.post('/suite/run')
+async def run_suite(request: SuiteRunRequest):
+    if not request.case_ids or not all(request.case_ids):
+        raise fastapi.HTTPException(status_code=422, detail='请选择要跑的用例')
+    return await _claim_and_start(request)
+
+
+async def _claim_and_start(request: CaseRunRequest | SuiteRunRequest):
     import benchmark_runner
-    from api.solutions import loaded_case
 
     # **占位要在第一个 await 之前。** 下面的依赖检查会 await（还可能走 MCP 网络），
     # 先查后占的话两个并发请求会双双通过 —— 两次跑动同时注入用户消息、同时重置世界。
@@ -525,51 +597,69 @@ async def run_case(request: CaseRunRequest):
         raise
 
 
-async def _start_run(request: CaseRunRequest):
-    import benchmark_case
+def _check_run_safety(mcp_id, confirmed):
     import benchmark_runner
-    case = _case_to_run(request.case_id)
-    if not case:
-        raise fastapi.HTTPException(
-            status_code=409, detail='没有可跑的用例：在左边挑一个，或者给当前方案加一段 test')
-
-    # 智能控制没开，事件进不了 collector（`collector.project_running` 那道闸），
-    # 初始指令送进去也不会有人处理 —— 跑完会记一个 0 分，而那是基准测试在撒谎。
     import collector
     if not collector.project_running():
         raise fastapi.HTTPException(
             status_code=409, detail='还没「开始智能控制」——现在跑，指令送进去没人处理，只会记一个 0 分')
+    if benchmark_runner._agent_turn_running() or mcp_client.resource_actually_busy(None):
+        raise fastapi.HTTPException(status_code=409, detail='请等当前对话和设备动作结束再开始基准测试')
+    _check_confirmation(benchmark_runner.unsafe_cards(mcp_id), confirmed)
 
-    problems = benchmark_case.validate({'test': case})
-    if problems:
-        raise fastapi.HTTPException(status_code=422, detail='；'.join(problems))
+
+async def _start_run(request: CaseRunRequest | SuiteRunRequest):
+    import benchmark_case
+    import benchmark_runner
+    batch = isinstance(request, SuiteRunRequest)
+    cases = []
+    for case_id in request.case_ids if batch else [request.case_id]:
+        case = _case_to_run(case_id)
+        if not case:
+            raise fastapi.HTTPException(
+                status_code=409, detail='没有可跑的用例：在左边挑一个，或者给当前方案加一段 test')
+        cases.append((case_id, _run_name(case_id, case), case))
+
+    for _, _, case in cases:
+        problems = benchmark_case.validate({'test': case})
+        if problems:
+            raise fastapi.HTTPException(status_code=422, detail='；'.join(problems))
+        readiness = await case_readiness(benchmark_case.requires({'test': case}))
+        if not readiness.get('ok'):
+            raise fastapi.HTTPException(status_code=409, detail={
+                'error': '用例的依赖还不齐', 'readiness': readiness})
 
     # 仿真器不在场不是错误 —— 用例测的是解决方案，真机上照样能跑。
     mcp_id = find_simulator()
-    readiness = await case_readiness(benchmark_case.requires({'test': case}))
-    if not readiness.get('ok'):
-        raise fastapi.HTTPException(status_code=409, detail={
-            'error': '用例的依赖还不齐', 'readiness': readiness})
+    sim_url = _sim_url()
 
     # 安全闸：注入的文本和真实指令无法区分，画布上任何一张会动的真卡片都会真的动。
     # 仿真器在场时这组为空（它替所有会动的东西挡着），真机上非空，要人确认。
-    _check_confirmation(benchmark_runner.unsafe_cards(mcp_id),
-                        request.confirm_moving_cards)
+    safety_check = partial(_check_run_safety, mcp_id, request.confirm_moving_cards)
+    safety_check()
 
     environment = _environment()
     repeats = max(1, int(request.repeats))
-    run_id = benchmark_store.create_run(
-        _run_name(request.case_id, case), n_repeats=repeats,
-        tier=environment['tier'], llm_model=environment['llm_model'],
-        llm_provider=environment['llm_provider'], host=environment['host'],
-        image_tags=environment['image_tags'], git_shas=environment['git_shas'],
-        session_id=_current_session())
-
-    run = benchmark_runner.CaseRun(case, mcp_id, repeats, int(request.seed),
-                                   run_id, environment, case_id=request.case_id)
+    if batch:
+        name = request.suite_name.strip() or '批量基准测试'
+        suite_id = benchmark_store.create_suite_run(
+            name, n_repeats=repeats, case_count=len(cases),
+            llm_model=environment['llm_model'], llm_provider=environment['llm_provider'],
+            host=environment['host'], image_tags=environment['image_tags'])
+        run = benchmark_runner.SuiteRun(cases, mcp_id, repeats, request.seed, suite_id,
+                                        name, environment, sim_url=sim_url,
+                                        safety_check=safety_check)
+        result = {'suite_run_id': suite_id, 'case_count': len(cases)}
+    else:
+        case_id, name, case = cases[0]
+        run_id = benchmark_store.create_run(name, n_repeats=repeats, **environment)
+        run = benchmark_runner.CaseRun(case, mcp_id, repeats, request.seed, run_id,
+                                       environment, case_id=case_id, sim_url=sim_url,
+                                       safety_check=safety_check)
+        result = {'run_id': run_id}
     benchmark_runner.set_current(run)
     run.start()
-    return {'run_id': run_id, 'repeats': repeats, 'mcp_id': mcp_id}
+    return {**result, 'repeats': repeats, 'mcp_id': mcp_id, 'sim_url': sim_url}
 
 
 @router.get('/case/progress')
@@ -590,6 +680,24 @@ async def case_abort():
 
 
 # ── 历史 ──────────────────────────────────────────────────────────────────────
+
+@router.get('/suites')
+async def suites(limit: int = 30):
+    return {'suites': benchmark_store.list_suite_runs(limit=limit)}
+
+
+@router.get('/suites/{suite_run_id}')
+async def suite_detail(suite_run_id: str):
+    stored = benchmark_store.get_suite_run(suite_run_id)
+    if stored is None:
+        raise fastapi.HTTPException(status_code=404, detail='unknown suite run')
+    return stored
+
+
+@router.get('/compare-models')
+async def compare_models(suite: str = ''):
+    return {'models': benchmark_store.compare_models(suite=suite)}
+
 
 @router.get('/runs')
 async def runs(limit: int = Query(50, ge=1, le=500)):
@@ -632,7 +740,8 @@ async def run_timeline(run_id: str):
         raise fastapi.HTTPException(status_code=404, detail='unknown run')
 
     cases = stored.get('cases') or []
-    facts = next((c.get('facts') for c in cases if c.get('facts')), {}) or {}
+    first = next((c for c in cases if c.get('facts')), {})
+    facts = first.get('facts') or {}
     # 跑动还在进行时，事实**一条都还没落盘** —— 那是每次重复跑完才写的。于是详情页
     # 的「世界真的做了什么」一直是空的，刷新也没用，看起来像世界什么都没做。
     # 正在跑的那一次直接问活的世界要。
@@ -661,14 +770,14 @@ async def run_timeline(run_id: str):
         # 这个弹窗只能回答「好不好」，回答不了「哪儿坏了」——而后者才是打开它的理由。
         'cases': [{k: c.get(k) for k in
                    ('repeat_idx', 'seed', 'outcome', 'score', 'assertions',
-                    'results', 'observations')}
+                    'results', 'observations', 'session_id', 'agent_track')}
                   for c in cases],
         'world': world,
         'transcript': facts.get('transcript') or [],
         'acp': facts.get('acp_posts') or [],
         # 定格的那一份优先：会话里的轮次运行结束之后还会被接着改写，现读一次，同一条
         # 记录过几分钟就换了个样子。老记录没有定格，只能现读。
-        'agent': stored.get('agent_track') or _agent_track(
+        'agent': first.get('agent_track') if first.get('session_id') else stored.get('agent_track') or _agent_track(
             stored.get('session_id', ''), stored.get('started_at'), stored.get('ended_at')),
     }
 
@@ -677,6 +786,8 @@ async def _live_facts(run_id: str) -> dict:
     """正在跑的那一次，此刻的事实。拿不到就空着 —— 详情页会照常说这次没有记录。"""
     import benchmark_runner
     run = benchmark_runner.current()
+    if isinstance(run, benchmark_runner.SuiteRun):
+        run = run.active
     if run is None or run.run_id != run_id:
         return {}
     try:

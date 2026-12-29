@@ -28,6 +28,7 @@ agent-core 自己把它派发出去的异步动作记成同样形状的事实。
 |---|---|
 | `nav_start` / `arrive` / `nav_cancelled` / `nav_failed` | 通道含 `base` |
 | `speak_start` / `speak_end` | 通道含 `mouth` |
+| `action_start` / `action_done` / `action_cancelled` / `action_failed` | 上肢、头或躯干通道 |
 
 没申报 `x-resource` 的工具不产出事实。这是**有意让它缺**而不是猜一个：一条猜错的事实
 会让裁判判错，而缺一条事实至少还能在预检里说出来。
@@ -56,6 +57,8 @@ import mcp_client
 # 申报的通道 → 这台机器上哪个部位在动。
 NAV_CHANNELS = frozenset({'base'})
 SPEECH_CHANNELS = frozenset({'mouth'})
+MANIP_CHANNELS = frozenset({'arm', 'arm_l', 'arm_r', 'arms', 'gripper', 'gripper_l',
+                            'gripper_r', 'hand', 'head', 'torso', 'upper_body'})
 
 # 结算状态 → 事实名。`completed` 之外的都不是到达，分开记是因为裁判要区分
 # 「被打断」和「撞停」—— 前者是用例设计的，后者是事故。
@@ -67,7 +70,7 @@ _NAV_END = {'completed': 'arrive', 'cancelled': 'nav_cancelled',
 # 第一版写的是 f'{kind}_start'，于是 speech 类产出 `speech_start`，而裁判读的是
 # `speak_start` —— 事实流里一句讲解都没有，`announce_after_arrive` 在真机上恒为失败，
 # 全程零报错。事件名是裁判那一侧的契约，得照抄，不该由这边的分类名决定。
-_PREFIX = {'nav': 'nav', 'speech': 'speak'}
+_PREFIX = {'nav': 'nav', 'speech': 'speak', 'manip': 'action'}
 
 
 class Recorder:
@@ -104,12 +107,14 @@ class Recorder:
         if kind is None:
             return
         label = self.label_of(args)
-        target = _string_args(args)
+        # 上肢动作要保留角度、开合量等数字，才看得出是否按要求执行。
+        target = dict(args or {}) if kind == 'manip' else _string_args(args)
         with self._lock:
             self._inflight[action_id] = {'kind': kind, 'tool': tool, 'label': label,
                                          'args': target}
             self._append(f'{_PREFIX[kind]}_start', tool=tool, label=label,
-                         action_id=action_id, args=target)
+                         action_id=action_id, args=target,
+                         status='running' if kind == 'manip' else None)
 
     def on_settled(self, action_id: str, _resource=None) -> None:
         with self._lock:
@@ -125,6 +130,11 @@ class Recorder:
                 self._append(name, tool=entry['tool'], label=entry['label'],
                              action_id=action_id, status=status,
                              **({'reason': status} if name == 'nav_failed' else {}))
+            elif entry['kind'] == 'manip':
+                name = {'completed': 'action_done', 'cancelled': 'action_cancelled',
+                        'barge_in': 'action_cancelled'}.get(status, 'action_failed')
+                self._append(name, tool=entry['tool'], args=entry['args'],
+                             action_id=action_id, status=status)
             else:
                 self._append('speak_end', tool=entry['tool'], action_id=action_id,
                              status=status)
@@ -196,6 +206,8 @@ def _kind(resource) -> str | None:
         return 'nav'
     if channels & SPEECH_CHANNELS:
         return 'speech'
+    if channels & MANIP_CHANNELS:
+        return 'manip'
     return None
 
 

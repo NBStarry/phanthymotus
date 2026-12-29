@@ -55,6 +55,9 @@ const METRICS = {
   first_response_s: ['首次响应', '秒'], interrupt_response_s: ['打断后响应', '秒'],
   incidents: ['事故', '次'], nav_failed: ['撞停', '次'],
   trail_occupied: ['压占用格', '点'], first_reason: ['原因', ''],
+  delivered: ['送达高台', ''], grasped: ['已抓起', ''], on_lower_desk: ['在桌面', ''],
+  bottle_tilt_deg: ['瓶身倾角', '°'], arm_actions: ['上身动作', '次'],
+  arm_failed: ['上身失败', '次'], collision_incidents: ['碰撞异常', '次'],
 };
 
 /** 「分数为什么是这个」—— 每条原则一张表：结论、项目、来源、权重、数值或理由。
@@ -71,7 +74,12 @@ export function scorecard(c) {
   items.forEach((i) => (byDim[i.dimension || 'answer_quality'] ||= []).push(i));
   const seen = c.observations || {};
 
-  return `<div class="bm-sc">${Object.keys(DIMS).filter((k) => byDim[k] || seen[k])
+  const physTable = seen.physical ? metricTable(seen.physical) : '';
+  const physSection = physTable
+    ? `<section class="bm-sc-dim"><header class="bm-sc-head"><b>物理真值</b><span class="bm-sc-num bm-sc-num--none">真值</span></header>${physTable}</section>`
+    : '';
+
+  return `<div class="bm-sc">${physSection}${Object.keys(DIMS).filter((k) => byDim[k] || seen[k])
     .map((k) => {
       const group = byDim[k] || [];
       const graded = group.filter((i) => i.measurable !== false);

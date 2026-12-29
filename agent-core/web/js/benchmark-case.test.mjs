@@ -12,8 +12,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { blockerRows, cardKey, compareNote, hardwareNotice, plannedUtterances,
-         runRefusal } from './benchmark.js';
+import { blockerRows, cardKey, compareNote, formatDuration, formatPassRate,
+         hardwareNotice, plannedUtterances, runRefusal } from './benchmark.js';
 import { normalizeInjection } from './benchmark-editor.js';
 
 test('依赖齐了就没有任何一条拦路的', () => {
@@ -463,4 +463,30 @@ test('换一条运行看，从打分细节开始', () => {
 test('关掉之后重新打开也从打分细节开始', () => {
   // `close()` 把 openRunId 清空，所以重开算换了一条。
   assert.equal(paneFor('run-1', '', 'log'), 'score');
+});
+
+// ── 成功率与耗时格式化 ────────────────────────────────────────────────────────
+
+test('formatPassRate 输出百分比和 k/N', () => {
+  assert.equal(formatPassRate({ pass_rate: 0.8, pass_count: 8, total_count: 10 }), '80% (8/10)');
+  assert.equal(formatPassRate({ pass_rate: 0, pass_count: 0, total_count: 10 }), '0% (0/10)');
+  assert.equal(formatPassRate(null), '');
+  assert.equal(formatPassRate({ total_count: 0 }), '');
+});
+
+test('formatDuration 处理正常值与空值', () => {
+  assert.equal(formatDuration(12.34), '12.3s');
+  assert.equal(formatDuration(0), '0.0s');
+  assert.equal(formatDuration(null), '—');
+  assert.equal(formatDuration(NaN), '—');
+});
+
+test('scorecard 独立渲染 observations.physical 物理真值', () => {
+  const html = scorecard({
+    results: [{ dimension: 'physical_safety', ok: true, weight: 10, text: '无碰撞' }],
+    observations: { physical: { delivered: 1, grasped: 1, bottle_tilt_deg: 2.34, collision_incidents: 0 } },
+  });
+  assert.match(html, /物理真值/);
+  assert.match(html, /送达高台/);
+  assert.match(html, /2\.34/);
 });

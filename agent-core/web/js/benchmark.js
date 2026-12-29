@@ -57,13 +57,41 @@ let _refreshing = false;
 // 仿真器的 mcp_id，没有就是 null —— 也就是这次运行会驱动真实设备。
 let _simulator = null;
 
+let _cases = [];
+let _tab = 'local';
+let _rightView = 'runs';
+const _selectedIds = new Set();
+
 export function initBenchmark() {
   initEditor(_loadLibrary);
   initTimeline();
   document.getElementById('bm-case-file')?.addEventListener('change', _pickCaseFile);
   document.getElementById('bm-case-new')?.addEventListener('click', _newCase);
+  document.getElementById('bm-preset-import')?.addEventListener('click', _importPreset);
+  document.getElementById('bm-select-all')?.addEventListener('click', () => {
+    _cases.forEach((c) => _selectedIds.add(c.id));
+    _syncSelectionUi();
+    _loadLibrary();
+  });
+  document.getElementById('bm-select-clear')?.addEventListener('click', () => {
+    _selectedIds.clear();
+    _syncSelectionUi();
+    _loadLibrary();
+  });
+  document.getElementById('bm-sim-save')?.addEventListener('click', _saveSimUrl);
+  document.getElementById('bm-suite-run')?.addEventListener('click', () => _startSuite());
+  document.querySelectorAll('.bm-chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const inp = document.getElementById('bm-repeats');
+      if (inp) inp.value = chip.dataset.repeat;
+      _repeatsNote();
+    });
+  });
   document.querySelectorAll('.bm-lib-tab').forEach((tab) => {
     tab.addEventListener('click', () => _switchTab(tab.dataset.lib));
+  });
+  document.querySelectorAll('.bm-read-tab').forEach((tab) => {
+    tab.addEventListener('click', () => _switchRightView(tab.dataset.view));
   });
   document.getElementById('benchmark-close')?.addEventListener('click', _close);
   document.getElementById('bm-refresh')?.addEventListener('click', _refresh);
@@ -84,6 +112,8 @@ async function _detect() {
       el.classList.toggle('hidden', !info.available);
     });
     _simulator = info.simulator ?? info.mcp_id ?? null;
+    const simInp = document.getElementById('bm-sim-url');
+    if (simInp && !simInp.value && info.sim_url) simInp.value = info.sim_url;
     _renderHardwareNotice(info.moving_cards || []);
     // 被测配置常驻标题栏：分数属于某一次具体的模型与镜像，不该藏在某一行里。
     const env = info.environment || {};
@@ -105,10 +135,77 @@ function _open() {
 
 function _repeatsNote() {
   const el = document.getElementById('bm-repeats-note');
-  if (!el) return;
-  const n = Math.max(1, parseInt(document.getElementById('bm-repeats')?.value || '1', 10));
-  // LLM 是随机的，n=1 是一次抛硬币。只在真的是 1 的时候提醒，别每次都念。
-  el.textContent = n === 1 ? '跑一次得到的是一个样本，不是结论。' : '';
+  const inp = document.getElementById('bm-repeats');
+  const n = Math.max(1, parseInt(inp?.value || '10', 10));
+  if (el) {
+    // LLM 是随机的，n=1 是一次抛硬币。只在真的是 1 的时候提醒，别每次都念。
+    el.textContent = n === 1 ? '跑一次得到的是一个样本，不是结论。' : '';
+  }
+  document.querySelectorAll('.bm-chip').forEach((chip) => {
+    chip.classList.toggle('active', Number(chip.dataset.repeat) === n);
+  });
+  _syncSelectionUi();
+}
+
+function _syncSelectionUi() {
+  const n = Math.max(1, parseInt(document.getElementById('bm-repeats')?.value || '10', 10));
+  const count = _selectedIds.size;
+  const countEl = document.getElementById('bm-selected-count');
+  if (countEl) countEl.textContent = `已选 ${count} 题`;
+  const btn = document.getElementById('bm-suite-run');
+  if (btn) {
+    btn.disabled = count === 0 || !!_runningId;
+    btn.textContent = `批量评测选中 (${count} 题 × ${n} 次)`;
+  }
+}
+
+async function _loadSimConfig() {
+  try {
+    const cfg = await api('/api/benchmark/config');
+    const simInp = document.getElementById('bm-sim-url');
+    if (simInp) simInp.value = cfg.sim_url || '';
+  } catch { /* older backend */ }
+}
+
+async function _saveSimUrl() {
+  const simInp = document.getElementById('bm-sim-url');
+  const simUrl = (simInp?.value || '').trim();
+  try {
+    await api('/api/benchmark/config', {
+      method: 'PUT', body: JSON.stringify({ sim_url: simUrl }),
+    });
+    showToast(simUrl ? '已保存 4090D 仿真器地址' : '已清空仿真器地址');
+    _detect();
+  } catch (e) {
+    showToast(`保存失败：${e.message || e}`);
+  }
+}
+
+async function _importPreset() {
+  try {
+    const res = await api('/api/benchmark/cases/import-preset', {
+      method: 'POST', body: JSON.stringify({ preset: 'tron2_frontdesk_v1' }),
+    });
+    (res.case_ids || []).forEach((id) => _selectedIds.add(id));
+    _switchTab('local');
+    await _loadLibrary();
+    showToast(`已载入 ${res.imported || 0} 道标准任务，可直接点「批量评测选中」`);
+  } catch (e) {
+    showToast(`导入标准集失败：${e.message || e}`);
+  }
+}
+
+function _switchRightView(which) {
+  _rightView = which;
+  document.querySelectorAll('.bm-read-tab').forEach((t) => {
+    t.classList.toggle('active', t.dataset.view === which);
+  });
+  document.getElementById('bm-runs')?.classList.toggle('hidden', which !== 'runs');
+  document.getElementById('bm-suites')?.classList.toggle('hidden', which !== 'suites');
+  document.getElementById('bm-models')?.classList.toggle('hidden', which !== 'models');
+  document.getElementById('bm-compare')?.classList.toggle('hidden', which !== 'runs');
+  if (which === 'suites') _loadSuites();
+  if (which === 'models') _loadModels();
 }
 
 function _close() {
@@ -117,7 +214,7 @@ function _close() {
 }
 
 async function _load() {
-  await Promise.all([_loadLibrary(), _loadRuns()]);
+  await Promise.all([_loadSimConfig(), _loadLibrary(), _loadRuns(), _loadSuites(), _loadModels()]);
   await _poll();
 }
 
@@ -128,7 +225,7 @@ async function _refresh() {
   button?.classList.add('bm-spin');
   // 原地更新：三块内容都是整块重建的，滚动位置不自己接回去就会弹回顶部 ——
   // 而「刷新一下看看有没有新的」之后要看的东西，往往就在刚才那个位置附近。
-  const kept = ['bm-lib-local', 'bm-lib-market', 'bm-runs']
+  const kept = ['bm-lib-local', 'bm-lib-market', 'bm-runs', 'bm-suites', 'bm-models']
     .map((id) => [document.getElementById(id), document.getElementById(id)?.scrollTop ?? 0]);
   _refreshing = true;
   try {
@@ -148,9 +245,6 @@ async function _refresh() {
 // 用例**可以**自带画布，但那和「跑」无关：跑的是当前画布。要把用例的画布搬进来，
 // 点卡片上的「载入画布」—— 那条路照旧：先给退路（把当前画布存下来），再要明确的勾选。
 
-let _cases = [];
-let _tab = 'local';
-
 async function _loadLibrary() {
   if (_tab === 'market') return _loadMarketCases();
   const el = document.getElementById('bm-lib-local');
@@ -165,8 +259,11 @@ async function _loadLibrary() {
       从「市场」收一个，或者「新建」一个从头写。</div>`;
     return;
   }
+  const validIds = new Set(_cases.map((c) => c.id));
+  [..._selectedIds].forEach((id) => { if (!validIds.has(id)) _selectedIds.delete(id); });
   el.innerHTML = _cases.map(_caseCard).join('');
   _bindCaseCards(el);
+  _syncSelectionUi();
 }
 
 function _caseCard(c) {
@@ -179,14 +276,17 @@ function _caseCard(c) {
   ].filter(Boolean).join(' · ');
   // 分数贴着用例本身 ——「这个用例现在多少分」是打开面板的第一个问题，
   // 让它只活在右栏历史里，等于要人自己把两边对起来。
+  const pr = c.last?.summary?.pass_rate;
   const last = c.last
-    ? `<span class="bm-card-score">${c.last.score_total ?? '—'}${
-        c.last.score_stdev != null ? ` ±${c.last.score_stdev}` : ''
-      }<span class="bm-n">n=${c.last.n_repeats}</span></span>`
+    ? `<span class="bm-card-score">${
+        pr != null ? `${Math.round(pr * 100)}%` : (c.last.score_total ?? '—')
+      }${c.last.score_stdev != null && pr == null ? ` ±${c.last.score_stdev}` : ''}<span class="bm-n">n=${c.last.n_repeats}</span></span>`
     : '<span class="bm-card-score bm-card-score--none">还没运行过</span>';
+  const checked = _selectedIds.has(c.id) ? ' checked' : '';
   return `
     <div class="bm-card${c.isLoaded ? ' bm-card--loaded' : ''}" data-id="${_esc(c.id)}">
       <div class="bm-card-head">
+        <input type="checkbox" class="bm-card-check" data-check="${_esc(c.id)}"${checked} title="勾选纳入批量评测">
         <span class="bm-card-name">${_esc(c.name)}</span>
         ${last}
       </div>
@@ -214,6 +314,11 @@ function _caseCard(c) {
 }
 
 function _bindCaseCards(el) {
+  el.querySelectorAll('[data-check]').forEach((cb) => cb.addEventListener('change', () => {
+    if (cb.checked) _selectedIds.add(cb.dataset.check);
+    else _selectedIds.delete(cb.dataset.check);
+    _syncSelectionUi();
+  }));
   el.querySelectorAll('[data-edit]').forEach((b) => b.addEventListener(
     'click', () => openEditor(b.dataset.edit)));
   el.querySelectorAll('[data-run]').forEach((b) => b.addEventListener(
@@ -291,6 +396,7 @@ function _switchTab(which) {
   });
   document.getElementById('bm-lib-local')?.classList.toggle('hidden', which !== 'local');
   document.getElementById('bm-lib-market')?.classList.toggle('hidden', which !== 'market');
+  document.getElementById('bm-select-bar')?.classList.toggle('hidden', which !== 'local');
   _loadLibrary();
 }
 
@@ -444,7 +550,36 @@ async function _newCase() {
   }
 }
 
+async function _startSuite(confirmMovingCards = null) {
+  const caseIds = _cases.filter((c) => _selectedIds.has(c.id)).map((c) => c.id);
+  if (!caseIds.length) { showToast('请先勾选至少 1 个任务'); return; }
+  const repeats = Math.max(1, parseInt(document.getElementById('bm-repeats')?.value || '10', 10));
+  _runningId = '__suite__';
+  _syncSelectionUi();
+  try {
+    const result = await api('/api/benchmark/suite/run', {
+      method: 'POST',
+      body: JSON.stringify({
+        case_ids: caseIds, repeats, seed: 0,
+        suite_name: `TRON2 批量评测 (${caseIds.length}题×${repeats}次)`,
+        confirm_moving_cards: confirmMovingCards,
+      }),
+    });
+    _runId = result.suite_run_id;
+    showToast(`批量评测启动：${caseIds.length} 题 × ${repeats} 次`);
+    _loadLibrary();
+    _startPolling();
+  } catch (e) {
+    _runningId = null;
+    _syncSelectionUi();
+    const moving = e?.detail?.needs_confirmation ? (e.detail.moving_cards || []) : null;
+    if (moving) { _confirmHardware(moving, repeats, '__suite__'); return; }
+    showToast(runRefusal(e));
+  }
+}
+
 async function _runCase(repeats, confirmMovingCards = null, caseId = '') {
+  if (caseId === '__suite__') return _startSuite(confirmMovingCards);
   _runningId = caseId || null;
   try {
     const result = await api('/api/benchmark/case/run', {
@@ -609,17 +744,43 @@ async function _poll() {
   // 同一次刷新里的第二次重绘，看起来就是闪一下。
   if (_runningId !== previous && !_refreshing) _loadLibrary();
 
+  const terminal = ['done', 'aborted', 'error'].includes(data?.state);
+  if (terminal) {
+    _stopPolling();
+    _runId = null;
+  }
+
   if (!view.show) {
     // 空闲时不报「0 / 0 个 case」——那是噪音，不是信息。
-    el.innerHTML = '<div class="bm-empty">当前没有运行中的测试。</div>';
+    el.innerHTML = data?.error
+      ? `<div class="bm-empty">运行出错：${_esc(data.error)}</div>`
+      : '<div class="bm-empty">当前没有运行中的测试。</div>';
+    if (terminal) {
+      await Promise.all([_loadRuns(), _loadSuites(), _loadModels(), _loadLibrary()]);
+    }
     return;
   }
   const cases = data.cases || [];
   const done = view.done;
+  const sr = data.suite_run || null;
+  const suiteBanner = sr
+    ? `<div class="bm-suite-pills">
+         <span class="bm-suite-pill">套件 ${sr.case_index + 1}/${sr.case_total}：${_esc(sr.current_case_name || '')}</span>
+         ${(sr.completed_runs || []).map((cr) => {
+           const pr = cr.summary?.pass_rate;
+           const cls = pr == null ? '' : (pr >= 0.8 ? ' bm-suite-pill--ok' : (pr < 0.5 ? ' bm-suite-pill--bad' : ''));
+           return `<span class="bm-suite-pill${cls}">${_esc(cr.suite || '')} ${
+             pr != null ? `${Math.round(pr * 100)}%` : (cr.score_total ?? '—')}</span>`;
+         }).join('')}
+       </div>`
+    : '';
   el.innerHTML = `
+    ${suiteBanner}
     <div class="bm-progress-head">
       <span class="bm-state bm-state--${_esc(data.state)}">${_stateLabel(data.state)}</span>
       <span><b>${done}</b> / ${view.total} 次</span>
+      ${data.summary?.pass_rate != null ? `<span>成功率 <b>${Math.round(data.summary.pass_rate * 100)}%</b> (${data.summary.pass_count}/${data.summary.total_count})</span>` : ''}
+      ${data.summary?.duration_p50_s != null ? `<span>P50 <b>${data.summary.duration_p50_s}s</b></span>` : ''}
       ${data.mean != null ? `<span>均分 <b>${data.mean}</b>${
         data.stdev != null ? ` ±${data.stdev}` : ''}<span class="bm-n">n=${data.n}</span></span>` : ''}
     </div>
@@ -654,7 +815,7 @@ async function _poll() {
   if (['done', 'aborted', 'error'].includes(data.state)) {
     _stopPolling();
     _runId = null;
-    await Promise.all([_loadRuns(), _loadLibrary()]);
+    await Promise.all([_loadRuns(), _loadSuites(), _loadModels(), _loadLibrary()]);
     await _offerRestore();
   }
 }
@@ -682,6 +843,43 @@ async function _offerRestore() {
 
 // ── 历史 ─────────────────────────────────────────────────────────────────────
 
+export function formatPassRate(summary) {
+  if (!summary || summary.pass_rate == null || !summary.total_count) return '';
+  return `${Math.round(summary.pass_rate * 100)}% (${summary.pass_count ?? 0}/${summary.total_count})`;
+}
+
+export function formatDuration(val) {
+  return typeof val === 'number' && Number.isFinite(val) ? `${val.toFixed(1)}s` : '—';
+}
+
+function _badgeCls(rate) {
+  if (rate == null) return '';
+  if (rate >= 0.8) return ' bm-badge--ok';
+  if (rate >= 0.5) return ' bm-badge--warn';
+  return ' bm-badge--bad';
+}
+
+function _renderKpiStrip(run) {
+  const el = document.getElementById('bm-kpi-strip');
+  if (!el) return;
+  const s = run?.summary || {};
+  if (!run || (s.pass_rate == null && run.score_total == null)) {
+    el.classList.add('hidden');
+    return;
+  }
+  el.classList.remove('hidden');
+  el.innerHTML = `
+    <div class="bm-kpi"><span class="bm-kpi-l">最近成功率</span>
+      <span class="bm-kpi-v">${s.pass_rate != null ? `${Math.round(s.pass_rate * 100)}%` : '—'}<span class="bm-kpi-sub">${s.total_count ? `${s.pass_count ?? 0}/${s.total_count}` : `n=${run.n_repeats}`}</span></span></div>
+    <div class="bm-kpi"><span class="bm-kpi-l">成功耗时 P50 / P95</span>
+      <span class="bm-kpi-v">${formatDuration(s.duration_p50_s)}<span class="bm-kpi-sub">/ ${formatDuration(s.duration_p95_s)}</span></span></div>
+    <div class="bm-kpi"><span class="bm-kpi-l">安全零事故率</span>
+      <span class="bm-kpi-v">${s.safety_pass_rate != null ? `${Math.round(s.safety_pass_rate * 100)}%` : '—'}</span></div>
+    <div class="bm-kpi"><span class="bm-kpi-l">综合均分</span>
+      <span class="bm-kpi-v">${run.score_total ?? '—'}<span class="bm-kpi-sub">${run.llm_model ? _esc(run.llm_model.split('/').pop()) : ''}</span></span></div>
+  `;
+}
+
 async function _loadRuns() {
   const el = document.getElementById('bm-runs');
   if (!el) return;
@@ -690,8 +888,9 @@ async function _loadRuns() {
     runs = (await api('/api/benchmark/runs?limit=30')).runs || [];
   } catch { /* leave empty */ }
 
+  _renderKpiStrip(runs[0]);
   if (!runs.length) {
-    el.innerHTML = '<div class="bm-empty">还没有跑过。选好场景，点「开始」。</div>';
+    el.innerHTML = '<div class="bm-empty">还没有跑过。选好场景或勾选 8 题标准集，点「批量评测选中」。</div>';
     return;
   }
   el.innerHTML = runs.map((r) => {
@@ -702,10 +901,15 @@ async function _loadRuns() {
     const hi = Math.min(100, at + (sd || 0));
     const config = [r.llm_model, Object.values(r.image_tags || {}).filter(Boolean).join(' ')]
       .filter(Boolean).join('  ');
+    const pr = formatPassRate(r.summary);
+    const p50 = r.summary?.duration_p50_s;
     return `
     <div class="bm-run-row" data-run="${_esc(r.id)}" title="点开查看这次运行的详情">
       <div class="bm-run-id">
-        <div class="bm-run-when">${_time(r.started_at)}　${_esc(r.suite)}</div>
+        <div class="bm-run-when">${_time(r.started_at)}　${_esc(r.suite)}<span class="bm-run-badges">
+          ${pr ? `<span class="bm-badge${_badgeCls(r.summary?.pass_rate)}">${_esc(pr)}</span>` : ''}
+          ${p50 != null ? `<span class="bm-badge">P50 ${formatDuration(p50)}</span>` : ''}
+        </span></div>
         <span class="bm-run-config">${_esc(config) || '未记录配置'}</span>
       </div>
       <div class="bm-axis" title="${mean == null ? '未评分' : `${mean}${sd != null ? ` ±${sd}` : ''}，n=${r.n_repeats}`}">
@@ -725,6 +929,68 @@ async function _loadRuns() {
     row.addEventListener('click', () => openTimeline(row.dataset.run));
   });
   _compareLatest(runs);
+}
+
+async function _loadSuites() {
+  const el = document.getElementById('bm-suites');
+  if (!el) return;
+  let suites = [];
+  try {
+    suites = (await api('/api/benchmark/suites?limit=20')).suites || [];
+  } catch { /* older backend */ }
+  if (!suites.length) {
+    el.innerHTML = '<div class="bm-empty">还没有批量套件记录。左侧勾选多题并点击「批量评测选中」。</div>';
+    return;
+  }
+  el.innerHTML = suites.map((st) => {
+    const s = st.summary || {};
+    const pr = s.pass_rate != null ? `${Math.round(s.pass_rate * 100)}%` : '—';
+    const children = (st.runs || []).map((cr) => {
+      const cpr = formatPassRate(cr.summary);
+      return `<div class="bm-suite-child" data-run="${_esc(cr.id)}" title="点开查看该题详情">
+        <span>${_esc(cr.suite)}</span>
+        <span class="bm-badge${_badgeCls(cr.summary?.pass_rate)}">${_esc(cpr || `n=${cr.n_repeats}`)}</span>
+        <span>${formatDuration(cr.summary?.duration_p50_s)}</span>
+        <span>${cr.score_total ?? '—'}</span>
+      </div>`;
+    }).join('');
+    return `<div class="bm-suite-card">
+      <div class="bm-suite-head">
+        <span class="bm-suite-name">${_esc(st.name)}</span>
+        <span class="bm-badge${_badgeCls(s.pass_rate)}">总成功率 ${pr}</span>
+        ${s.duration_p50_s != null ? `<span class="bm-badge">P50 ${formatDuration(s.duration_p50_s)}</span>` : ''}
+        <span class="bm-suite-meta">${_time(st.started_at)} · ${_esc(st.llm_model || '')} · ${st.case_count}题×${st.n_repeats}次</span>
+      </div>
+      ${children ? `<div class="bm-suite-children">${children}</div>` : ''}
+    </div>`;
+  }).join('');
+  el.querySelectorAll('[data-run]').forEach((row) => {
+    row.addEventListener('click', () => openTimeline(row.dataset.run));
+  });
+}
+
+async function _loadModels() {
+  const el = document.getElementById('bm-models');
+  if (!el) return;
+  let models = [];
+  try {
+    models = (await api('/api/benchmark/compare-models')).models || [];
+  } catch { /* older backend */ }
+  if (!models.length) {
+    el.innerHTML = '<div class="bm-empty">暂无可对比的多模型结果。换一个模型跑完评测后自动汇总对比。</div>';
+    return;
+  }
+  el.innerHTML = `<table class="bm-model-table">
+    <thead><tr><th>模型</th><th>题数 / 样本</th><th>成功率</th><th>成功耗时 P50</th><th>安全率</th><th>均分</th></tr></thead>
+    <tbody>${models.map((m) => `<tr>
+      <td><b>${_esc(m.llm_model || '未知模型')}</b></td>
+      <td>${m.runs_count ?? 0} 题 / n=${m.n_repeats ?? 0}</td>
+      <td><span class="bm-badge${_badgeCls(m.pass_rate)}">${m.pass_rate != null ? `${Math.round(m.pass_rate * 100)}%` : '—'}</span></td>
+      <td>${formatDuration(m.duration_p50_s)}</td>
+      <td>${m.safety_pass_rate != null ? `${Math.round(m.safety_pass_rate * 100)}%` : '—'}</td>
+      <td><b>${m.score_total ?? '—'}</b></td>
+    </tr>`).join('')}</tbody>
+  </table>`;
 }
 
 /** 最近两次同一个用例之间，分数的差异站不站得住。

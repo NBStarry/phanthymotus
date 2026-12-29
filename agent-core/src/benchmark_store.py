@@ -19,6 +19,7 @@ LLM 是随机的，单次运行的分数是分布里的一个样本。`n=1` 的�
 """
 
 import json
+import statistics
 import time
 import uuid
 
@@ -43,6 +44,15 @@ _SCHEMA = (
         score_stdev  REAL,
         scores_by_dim TEXT DEFAULT '{}',
         detail       TEXT DEFAULT ''
+    )
+    ''',
+    '''
+    CREATE TABLE IF NOT EXISTS benchmark_suite_run (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running',
+        started_at REAL NOT NULL, ended_at REAL, n_repeats INTEGER NOT NULL DEFAULT 1,
+        case_count INTEGER NOT NULL DEFAULT 0, llm_model TEXT DEFAULT '',
+        llm_provider TEXT DEFAULT '', host TEXT DEFAULT '', image_tags TEXT DEFAULT '{}',
+        summary TEXT DEFAULT '{}', run_ids TEXT DEFAULT '[]'
     )
     ''',
     '''
@@ -86,8 +96,12 @@ _ADDITIONS = (
     # 裁判的逐步比对尤其：它是排查时最有用的那一份，却只活在内存里。
     'ALTER TABLE benchmark_case ADD COLUMN results TEXT',
     'ALTER TABLE benchmark_case ADD COLUMN observations TEXT',
+    'ALTER TABLE benchmark_case ADD COLUMN session_id TEXT',
+    'ALTER TABLE benchmark_case ADD COLUMN agent_track TEXT',
     'ALTER TABLE benchmark_run ADD COLUMN session_id TEXT',
     'ALTER TABLE benchmark_run ADD COLUMN agent_track TEXT',
+    "ALTER TABLE benchmark_run ADD COLUMN summary TEXT DEFAULT '{}'",
+    "ALTER TABLE benchmark_run ADD COLUMN suite_run_id TEXT DEFAULT ''",
 )
 
 
@@ -100,6 +114,7 @@ def _get_conn():
             conn.execute(statement)
         except Exception:
             pass        # 已经有这一列
+    conn.execute('CREATE INDEX IF NOT EXISTS idx_benchmark_suite ON benchmark_run(suite_run_id)')
     return conn
 
 
@@ -127,16 +142,16 @@ def _loads(raw, fallback):
 def create_run(suite: str, *, tier: str = 'fidelity', n_repeats: int = 1,
                llm_model: str = '', llm_provider: str = '', host: str = '',
                image_tags: dict | None = None, git_shas: dict | None = None,
-               session_id: str = '') -> str:
+               session_id: str = '', suite_run_id: str = '') -> str:
     run_id = f'bm-{int(time.time())}-{uuid.uuid4().hex[:6]}'
     conn = _get_conn()
     conn.execute(
         'INSERT INTO benchmark_run (id, suite, tier, status, started_at, n_repeats, '
-        'llm_model, llm_provider, host, image_tags, git_shas, session_id) '
-        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+        'llm_model, llm_provider, host, image_tags, git_shas, session_id, suite_run_id) '
+        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (run_id, suite, tier, 'running', time.time(), max(1, int(n_repeats)),
          llm_model, llm_provider, host, _dumps(image_tags or {}), _dumps(git_shas or {}),
-         session_id))
+         session_id, suite_run_id))
     conn.commit()
     return run_id
 
@@ -145,7 +160,8 @@ def add_case(run_id: str, *, scenario: str, repeat_idx: int = 0, seed: int = 0,
              ok: bool = False, outcome: str = '', score: float | None = None,
              elapsed_ms: int | None = None, assertions: list | None = None,
              artifacts_ref: str = '', facts: dict | None = None,
-             results: list | None = None, observations: dict | None = None) -> None:
+             results: list | None = None, observations: dict | None = None,
+             session_id: str = '', agent_track: list | None = None) -> None:
     """记一次 repeat 的结果。
 
     `facts` 是驱动那一侧的完整事实（事件流、播报记录、ACP 上报）。存下来，是因为
@@ -159,17 +175,19 @@ def add_case(run_id: str, *, scenario: str, repeat_idx: int = 0, seed: int = 0,
     conn = _get_conn()
     conn.execute(
         'INSERT INTO benchmark_case (run_id, scenario, repeat_idx, seed, ok, outcome, '
-        'score, elapsed_ms, assertions, artifacts_ref, facts, results, observations) '
-        'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'score, elapsed_ms, assertions, artifacts_ref, facts, results, observations, '
+        'session_id, agent_track) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (run_id, scenario, int(repeat_idx), int(seed), 1 if ok else 0, outcome,
          score, elapsed_ms, _dumps(assertions or []), artifacts_ref,
-         _dumps(facts or {}), _dumps(results or []), _dumps(observations or {})))
+         _dumps(facts or {}), _dumps(results or []), _dumps(observations or {}),
+         session_id, _dumps(agent_track or [])))
     conn.commit()
 
 
 def finish_run(run_id: str, *, status: str = 'done', score_total: float | None = None,
                score_stdev: float | None = None, scores_by_dim: dict | None = None,
-               detail: str = '', agent_track: list | None = None) -> None:
+               detail: str = '', agent_track: list | None = None,
+               summary: dict | None = None) -> None:
     """收尾一次运行。
 
     `agent_track` 在这里定格。会话里的轮次是**活的** —— 运行结束之后 agent 继续工作，
@@ -180,9 +198,9 @@ def finish_run(run_id: str, *, status: str = 'done', score_total: float | None =
     conn = _get_conn()
     conn.execute(
         'UPDATE benchmark_run SET status=?, ended_at=?, score_total=?, score_stdev=?, '
-        'scores_by_dim=?, detail=?, agent_track=? WHERE id=?',
+        'scores_by_dim=?, detail=?, agent_track=?, summary=? WHERE id=?',
         (status, time.time(), score_total, score_stdev,
-         _dumps(scores_by_dim or {}), detail, _dumps(agent_track or []), run_id))
+         _dumps(scores_by_dim or {}), detail, _dumps(agent_track or []), _dumps(summary or {}), run_id))
     conn.commit()
 
 
@@ -213,6 +231,8 @@ def mark_stale_runs() -> int:
         "UPDATE benchmark_run SET status='interrupted', ended_at=?, "
         "detail='agent-core 重启，运行被中断' WHERE status='running'",
         (time.time(),))
+    conn.execute("UPDATE benchmark_suite_run SET status='interrupted', ended_at=? WHERE status='running'",
+                 (time.time(),))
     conn.commit()
     return cursor.rowcount
 
@@ -230,12 +250,13 @@ def _run_row(row) -> dict:
         'scores_by_dim': _loads(row[14], {}), 'detail': row[15],
         'session_id': row[16] if len(row) > 16 else '',
         'agent_track': _loads(row[17], []) if len(row) > 17 else [],
+        'summary': _loads(row[18], {}), 'suite_run_id': row[19] or '',
     }
 
 
 _RUN_COLUMNS = ('id, suite, tier, status, started_at, ended_at, n_repeats, llm_model, '
                 'llm_provider, host, image_tags, git_shas, score_total, score_stdev, '
-                'scores_by_dim, detail, session_id, agent_track')
+                'scores_by_dim, detail, session_id, agent_track, summary, suite_run_id')
 
 
 def list_runs(limit: int = 50) -> list[dict]:
@@ -258,10 +279,11 @@ def get_run(run_id: str) -> dict | None:
          'outcome': c[4], 'score': c[5], 'elapsed_ms': c[6],
          'assertions': _loads(c[7], []), 'artifacts_ref': c[8],
          'facts': _loads(c[9], {}), 'results': _loads(c[10], []),
-         'observations': _loads(c[11], {})}
+         'observations': _loads(c[11], {}), 'session_id': c[12] or '',
+         'agent_track': _loads(c[13], [])}
         for c in conn.execute(
             'SELECT scenario, repeat_idx, seed, ok, outcome, score, elapsed_ms, '
-            'assertions, artifacts_ref, facts, results, observations '
+            'assertions, artifacts_ref, facts, results, observations, session_id, agent_track '
             'FROM benchmark_case WHERE run_id=? ORDER BY id',
             (run_id,)).fetchall()
     ]
@@ -282,14 +304,109 @@ def trend(suite: str = '', limit: int = 30) -> list[dict]:
     `llm_model` 与镜像 tag 一并返回 —— 两次运行之间分数变了，第一个问题永远是
     「变的是代码还是模型」，没有这两个字段就答不了。
     """
-    runs = [run for run in list_runs(limit=limit * 2)
-            if run['status'] == 'done' and (not suite or run['suite'] == suite)]
+    # 先按用例筛选再取最新 N 条，否则批跑完只有最后两个用例能显示上次结果。
+    rows = _get_conn().execute(
+        f"SELECT {_RUN_COLUMNS} FROM benchmark_run WHERE status='done' AND (?='' OR suite=?) "
+        'ORDER BY started_at DESC, rowid DESC LIMIT ?', (suite, suite, limit))
+    runs = [_run_row(row) for row in rows]
     return [{
         'id': run['id'], 'suite': run['suite'], 'started_at': run['started_at'],
         'score_total': run['score_total'], 'score_stdev': run['score_stdev'],
         'n_repeats': run['n_repeats'], 'llm_model': run['llm_model'],
         'image_tags': run['image_tags'], 'tier': run['tier'],
-    } for run in runs[:limit]][::-1]
+        'summary': run['summary'], 'suite_run_id': run['suite_run_id'],
+    } for run in reversed(runs)]
+
+
+def create_suite_run(name: str, *, n_repeats: int = 1, case_count: int = 0,
+                     llm_model: str = '', llm_provider: str = '', host: str = '',
+                     image_tags: dict | None = None) -> str:
+    suite_id = f'suite-{int(time.time())}-{uuid.uuid4().hex[:6]}'
+    with _get_conn() as conn:
+        conn.execute('INSERT INTO benchmark_suite_run (id, name, started_at, n_repeats, case_count, '
+                     'llm_model, llm_provider, host, image_tags) VALUES (?,?,?,?,?,?,?,?,?)',
+                     (suite_id, name, time.time(), n_repeats, case_count, llm_model, llm_provider,
+                      host, _dumps(image_tags or {})))
+    return suite_id
+
+
+def finish_suite_run(suite_run_id: str, *, status: str = 'done', summary: dict | None = None,
+                     run_ids: list[str] | None = None) -> None:
+    with _get_conn() as conn:
+        conn.execute('UPDATE benchmark_suite_run SET status=?, ended_at=?, summary=?, run_ids=? WHERE id=?',
+                     (status, time.time(), _dumps(summary or {}), _dumps(run_ids or []), suite_run_id))
+
+
+def _suite_rows(suite_id: str, limit: int) -> list[dict]:
+    conn = _get_conn()
+    rows = conn.execute("SELECT * FROM benchmark_suite_run WHERE (?='' OR id=?) "
+                        'ORDER BY started_at DESC LIMIT ?', (suite_id, suite_id, limit))
+    names = [field[0] for field in rows.description]
+    suites = []
+    for row in rows:
+        suite = dict(zip(names, row))
+        for field in ('image_tags', 'summary'):
+            suite[field] = _loads(suite[field], {})
+        # 子运行开始就能看到；不依赖整批结束后才写入的 run_ids。
+        children = conn.execute('SELECT id, suite, status, score_total, n_repeats, summary '
+                                'FROM benchmark_run WHERE suite_run_id=? ORDER BY started_at, rowid',
+                                (suite['id'],))
+        suite['runs'] = [{'id': c[0], 'suite': c[1], 'status': c[2], 'score_total': c[3],
+                          'n_repeats': c[4], 'summary': _loads(c[5], {})} for c in children]
+        suite['run_ids'] = _loads(suite['run_ids'], []) or [r['id'] for r in suite['runs']]
+        suites.append(suite)
+    return suites
+
+
+def list_suite_runs(limit: int = 30) -> list[dict]:
+    return _suite_rows('', max(1, min(int(limit), 500)))
+
+
+def get_suite_run(suite_run_id: str) -> dict | None:
+    rows = _suite_rows(suite_run_id, 1)
+    return rows[0] if rows else None
+
+
+def compare_models(suite: str = '') -> list[dict]:
+    """每个模型、每个任务只取最近一次完成的结果，不重复计算之前的尝试。"""
+    conn = _get_conn()
+    rows = conn.execute('''
+        SELECT id, llm_model, suite, n_repeats, score_total, summary FROM (
+            SELECT *, ROW_NUMBER() OVER (PARTITION BY llm_model, suite ORDER BY started_at DESC, rowid DESC) AS rank
+            FROM benchmark_run WHERE status='done' AND (?='' OR suite=?)
+        ) WHERE rank=1 ORDER BY llm_model, suite
+    ''', (suite, suite))
+    models = {}
+    for run_id, model, task, n, score, raw in rows:
+        summary = _loads(raw, {})
+        models.setdefault(model, {})[task] = {
+            'id': run_id, 'n_repeats': n, 'score_total': score,
+            'pass_rate': summary.get('pass_rate'), 'duration_p50_s': summary.get('duration_p50_s'),
+            'safety_pass_rate': summary.get('safety_pass_rate'),
+            'valid': n - summary.get('error_count', 0)}
+
+    def weighted(tasks, field, weight):
+        points = [(t[field], t[weight]) for t in tasks if t[field] is not None]
+        n = sum(count for _, count in points)
+        return round(sum(value * count for value, count in points) / n, 4) if n else None
+
+    out = []
+    for model, by_task in models.items():
+        tasks = by_task.values()
+        # 中位数不能再取中位数：把各任务通过的每次耗时放回同一个样本池。
+        durations = [ms / 1000 for t in tasks for ms, in conn.execute(
+            "SELECT elapsed_ms FROM benchmark_case WHERE run_id=? AND outcome='ok' AND elapsed_ms IS NOT NULL",
+            (t['id'],))]
+        out.append({'llm_model': model, 'runs_count': len(tasks),
+                    'n_repeats': sum(t['n_repeats'] for t in tasks),
+                    'pass_rate': weighted(tasks, 'pass_rate', 'n_repeats'),
+                    'duration_p50_s': statistics.median(durations) if durations else None,
+                    'safety_pass_rate': weighted(tasks, 'safety_pass_rate', 'valid'),
+                    'score_total': weighted(tasks, 'score_total', 'n_repeats'),
+                    'by_task': {k: {field: t[field] for field in ('pass_rate', 'duration_p50_s',
+                                                                  'score_total', 'n_repeats')}
+                                for k, t in by_task.items()}})
+    return out
 
 
 # ── 本机用例库 ────────────────────────────────────────────────────────────────
@@ -300,8 +417,12 @@ def trend(suite: str = '', limit: int = 30) -> list[dict]:
 def save_case(payload: dict, *, name: str = '', origin: str = '',
               case_id: str = '') -> str:
     """新建或覆盖一条用例。返回它的 id。"""
-    case_id = case_id or f'case-{int(time.time())}-{uuid.uuid4().hex[:6]}'
     conn = _get_conn()
+    if not case_id and origin.startswith('preset:'):
+        match = conn.execute('SELECT id FROM case_library WHERE origin=?', (origin,)).fetchone()
+        if match:
+            case_id = match[0]
+    case_id = case_id or f'case-{int(time.time())}-{uuid.uuid4().hex[:6]}'
     conn.execute(
         'INSERT INTO case_library (id, name, origin, updated_at, payload) '
         'VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET '

@@ -735,21 +735,41 @@
           <button class="bm-lib-tab active" data-lib="local">本机</button>
           <button class="bm-lib-tab" data-lib="market">市场</button>
           <span class="bm-lib-spacer"></span>
+          <button class="bm-linkbtn" id="bm-preset-import" title="导入 TRON2 上海前台 8 题标准任务集">8题标准集</button>
           <button class="bm-linkbtn" id="bm-case-new">新建</button>
           <label class="bm-linkbtn" for="bm-case-file">导入</label>
         </div>
         <input type="file" id="bm-case-file" accept="application/json,.json" hidden>
 
+        <div class="bm-select-bar" id="bm-select-bar">
+          <span id="bm-selected-count">已选 0 题</span>
+          <span class="bm-lib-spacer"></span>
+          <button class="bm-linkbtn" id="bm-select-all">全选</button>
+          <button class="bm-linkbtn" id="bm-select-clear">清空</button>
+        </div>
+
         <div id="bm-lib-local" class="bm-lib-panel"></div>
         <div id="bm-lib-market" class="bm-lib-panel hidden"></div>
 
         <div class="bm-launch">
+          <div class="bm-sim-row">
+            <label for="bm-sim-url">仿真器</label>
+            <input type="url" id="bm-sim-url" placeholder="http://10.100.121.226:59002">
+            <button class="bm-cardrun" id="bm-sim-save" type="button">保存</button>
+          </div>
           <label class="bm-repeats-row" for="bm-repeats">
             <span>重复</span>
-            <input type="number" id="bm-repeats" value="1" min="1" max="20">
+            <input type="number" id="bm-repeats" value="10" min="1" max="50">
             <span>次</span>
+            <span class="bm-repeat-chips">
+              <button type="button" class="bm-chip" data-repeat="1">1</button>
+              <button type="button" class="bm-chip" data-repeat="3">3</button>
+              <button type="button" class="bm-chip" data-repeat="5">5</button>
+              <button type="button" class="bm-chip active" data-repeat="10">10</button>
+            </span>
           </label>
           <p class="bm-note" id="bm-repeats-note"></p>
+          <button class="btn-primary bm-run" id="bm-suite-run" type="button" disabled>批量评测选中 (0 题 × 10 次)</button>
           <button class="bm-linkbtn bm-abort" id="bm-abort">停止当前运行</button>
         </div>
       </aside>
@@ -761,13 +781,22 @@
           <div id="bm-progress"></div>
         </div>
         <div class="bm-block bm-block--grow">
-          <h4 class="bm-h">历史</h4>
+          <div class="bm-read-head">
+            <div class="bm-read-tabs" role="tablist">
+              <button type="button" class="bm-read-tab active" data-view="runs">运行历史</button>
+              <button type="button" class="bm-read-tab" data-view="suites">批量套件</button>
+              <button type="button" class="bm-read-tab" data-view="models">模型对比</button>
+            </div>
+          </div>
+          <div class="bm-kpi-strip hidden" id="bm-kpi-strip"></div>
           <!-- 分数画在共享的 0-100 轴上，样本量与被测配置贴着它 ——
                「动没动」靠形状回答，而不是让人在四个列之间心算。 -->
           <!-- 最近两次之间的结论。不显著时这里写「测不出显著差异」而**不给方向** ——
                两个均值不同不等于有差别，而形状看起来总像是动了。 -->
           <div class="bm-compare hidden" id="bm-compare"></div>
-          <div id="bm-runs"></div>
+          <div id="bm-runs" class="bm-view-panel"></div>
+          <div id="bm-suites" class="bm-view-panel hidden"></div>
+          <div id="bm-models" class="bm-view-panel hidden"></div>
         </div>
       </section>
     </div>

@@ -311,7 +311,8 @@ def ux(facts: dict, marks: dict) -> dict:
     }
 
     # 跨钟的两个：只有事实流本身就是墙钟时才算。见模块文档。
-    if facts.get('source') != 'agent-core':
+    # HTTP 仿真只提供物理快照，动作事件仍是本机记录器的墙钟。
+    if facts.get('source') not in ('agent-core', 'http-simulator+agent-core'):
         why = '世界用的是仿真时钟，和墙钟记下的「用户说完」相减没有意义'
         out['first_response_s'] = Unmeasurable(why)
         out['interrupt_response_s'] = Unmeasurable(why)
@@ -359,7 +360,7 @@ def _interrupt_response(events: list[dict], injections_at: list, started):
     if not injections_at or started is None:
         return Unmeasurable('这次运行没有插话')
     reactions = sorted(e.get('t', 0.0) for e in events
-                       if e.get('event') in ('speak_start', 'nav_cancelled'))
+                       if e.get('event') in ('speak_start', 'nav_cancelled', 'action_cancelled'))
     gaps = []
     for mark in injections_at:
         at = float(mark) - float(started)
@@ -409,6 +410,25 @@ def physical_safety(facts: dict) -> dict:
     }
 
 
+def physical(facts: dict) -> dict | None:
+    """动作完成并不代表水瓶交付成功；后者只取世界真值。"""
+    state = facts.get('physical') or {}
+    events = facts.get('events') or []
+    if not state and not any(e.get('event', '').startswith('action_') for e in events):
+        return None
+    tilt = state.get('bottle_tilt_deg')
+    return {
+        'delivered': int(bool(state['delivered'])) if 'delivered' in state else None,
+        'grasped': int(bool(state['grasped'])) if 'grasped' in state else None,
+        'on_lower_desk': int(bool(state['on_lower_desk'])) if 'on_lower_desk' in state else None,
+        'bottle_tilt_deg': float(tilt) if tilt is not None else None,
+        'arm_actions': sum(e.get('event') == 'action_start' for e in events),
+        'arm_failed': sum(e.get('event') == 'action_failed' for e in events),
+        'collision_incidents': int(state.get('collision_incidents') or 0)
+                               or sum(e.get('event') == 'collision' for e in events),
+    }
+
+
 # ── 总装 ──────────────────────────────────────────────────────────────────────
 
 def observations(facts: dict, spans: list[dict], usage: dict, window: tuple,
@@ -421,7 +441,7 @@ def observations(facts: dict, spans: list[dict], usage: dict, window: tuple,
     """
     marks = dict(marks or {})
     marks.setdefault('started', window[0] if window else None)
-    return {
+    out = {
         'world_timing': world_timing(facts),
         'concurrency': concurrency(facts, spans, window),
         # `call_count` 是**推出来的成功轮数**：`perf_spans` 不记一轮成没成功，而
@@ -432,3 +452,7 @@ def observations(facts: dict, spans: list[dict], usage: dict, window: tuple,
         'ux': ux(facts, marks),
         'physical_safety': physical_safety(facts),
     }
+    measured = physical(facts)
+    if measured is not None:
+        out['physical'] = measured
+    return out
