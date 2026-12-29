@@ -550,10 +550,14 @@ async function _newCase() {
   }
 }
 
-async function _startSuite(confirmMovingCards = null) {
-  const caseIds = _cases.filter((c) => _selectedIds.has(c.id)).map((c) => c.id);
+async function _startSuite(confirmMovingCards = null, frozen = null) {
+  const caseIds = frozen?.caseIds
+    ? [...frozen.caseIds]
+    : _cases.filter((c) => _selectedIds.has(c.id)).map((c) => c.id);
   if (!caseIds.length) { showToast('请先勾选至少 1 个任务'); return; }
-  const repeats = Math.max(1, parseInt(document.getElementById('bm-repeats')?.value || '10', 10));
+  const repeats = frozen?.repeats != null
+    ? Math.max(1, parseInt(frozen.repeats, 10))
+    : Math.max(1, parseInt(document.getElementById('bm-repeats')?.value || '10', 10));
   _runningId = '__suite__';
   _syncSelectionUi();
   try {
@@ -573,13 +577,13 @@ async function _startSuite(confirmMovingCards = null) {
     _runningId = null;
     _syncSelectionUi();
     const moving = e?.detail?.needs_confirmation ? (e.detail.moving_cards || []) : null;
-    if (moving) { _confirmHardware(moving, repeats, '__suite__'); return; }
+    if (moving) { _confirmHardware(moving, repeats, '__suite__', { caseIds, repeats }); return; }
     showToast(runRefusal(e));
   }
 }
 
-async function _runCase(repeats, confirmMovingCards = null, caseId = '') {
-  if (caseId === '__suite__') return _startSuite(confirmMovingCards);
+async function _runCase(repeats, confirmMovingCards = null, caseId = '', frozen = null) {
+  if (caseId === '__suite__') return _startSuite(confirmMovingCards, frozen);
   _runningId = caseId || null;
   try {
     const result = await api('/api/benchmark/case/run', {
@@ -628,21 +632,50 @@ export function plannedUtterances(testBlock) {
   (run.injections || []).forEach((injection) => {
     const when = injection.after_arrival
       ? `到达 ${injection.after_arrival} 后 ${injection.delay || 0} 秒`
-      : `第 ${injection.at ?? '?'} 秒`;
+      : injection.after_action != null
+        ? `第 ${injection.after_action} 个动作后${injection.delay ? ` ${injection.delay} 秒` : ''}`
+        : `第 ${injection.at ?? '?'} 秒`;
     lines.push({ label: `插话 · ${when}`, text: injection.text || '' });
   });
   return lines;
 }
 
-async function _confirmHardware(moving, repeats, caseId = '') {
+/** 汇总一个或多个用例记录将发出的全部指令；多题套件时带上题名前缀。 */
+export function plannedUtterancesForCases(cases = []) {
+  const lines = [];
+  (cases || []).forEach((c) => {
+    const testBlock = c?.payload?.test || c?.test || c;
+    const per = plannedUtterances(testBlock);
+    const prefix = cases.length > 1 && c?.name ? `${c.name} · ` : '';
+    per.forEach((l) => lines.push({ label: `${prefix}${l.label}`, text: l.text }));
+  });
+  return lines;
+}
+
+async function _confirmHardware(moving, repeats, caseId = '', frozen = null) {
   const el = document.getElementById('bm-progress');
   if (!el) return;
-  // 指令从**服务端当前载入的那个用例**读，不从列表卡片读 —— 会跑的是前者。
-  // 两者不一致的时候（刚改过、还没载入），照着列表念给人听就是念错了。
+  // 指令始终从服务端读权威记录，不信任列表缓存 —— 批量套件使用冻结的 caseIds，
+  // 单题拉取对应 caseId，都拿不到时才退回旧的 `/api/benchmark/case`。
   let lines = [];
+  let previewOk = false;
   try {
-    lines = plannedUtterances((await api('/api/benchmark/case')).case);
-  } catch { /* 读不到就明说，见下面那条占位 */ }
+    const targetIds = caseId === '__suite__'
+      ? (frozen?.caseIds || _cases.filter((c) => _selectedIds.has(c.id)).map((c) => c.id))
+      : (caseId ? [caseId] : []);
+    if (targetIds.length) {
+      const records = await Promise.all(
+        targetIds.map((id) => api(`/api/benchmark/cases/${encodeURIComponent(id)}`)));
+      lines = plannedUtterancesForCases(records);
+      previewOk = lines.length > 0;
+    } else {
+      lines = plannedUtterances((await api('/api/benchmark/case')).case);
+      previewOk = lines.length > 0;
+    }
+  } catch { /* 读不到就明说，并禁用开始按钮 */ }
+  const frozenSpec = caseId === '__suite__'
+    ? { caseIds: [...(frozen?.caseIds || _cases.filter((c) => _selectedIds.has(c.id)).map((c) => c.id))], repeats }
+    : null;
   el.innerHTML = `
     <div class="bm-overwrite bm-hardware">
       <p class="bm-note"><b>这次运行会驱动真实设备。</b>用例的指令经由主 agent 变成
@@ -656,7 +689,7 @@ async function _confirmHardware(moving, repeats, caseId = '') {
           `<li>[${_esc(l.label)}] ${_esc(l.text)}</li>`).join('') ||
           '<li class="bm-dim">读不到用例内容 —— 不知道会发出什么，先别跑</li>'}</ul>
       </div>
-      <label class="bm-confirm"><input type="checkbox" id="bm-confirm-hardware">
+      <label class="bm-confirm"><input type="checkbox" id="bm-confirm-hardware"${previewOk ? '' : ' disabled'}>
         我确认现场有人，周围安全</label>
       <div class="bm-case-actions">
         <button class="btn-primary" id="bm-hw-go" disabled>开始运行</button>
@@ -665,10 +698,13 @@ async function _confirmHardware(moving, repeats, caseId = '') {
     </div>`;
   const confirm = document.getElementById('bm-confirm-hardware');
   const go = document.getElementById('bm-hw-go');
-  // 默认不做的事：勾了才亮。和覆盖画布同一个形态。
-  confirm?.addEventListener('change', () => { go.disabled = !confirm.checked; });
+  // 默认不做的事：预览完整且勾了才亮。和覆盖画布同一个形态。
+  confirm?.addEventListener('change', () => { go.disabled = !previewOk || !confirm.checked; });
   document.getElementById('bm-hw-cancel')?.addEventListener('click', () => { _poll(); });
-  go?.addEventListener('click', () => _runCase(repeats, moving.map(cardKey), caseId));
+  go?.addEventListener('click', () => {
+    if (!previewOk) return;
+    _runCase(repeats, moving.map(cardKey), caseId, frozenSpec);
+  });
 }
 
 /** 拒绝跑的理由要说成人话，尤其是安全那条 —— 它不是故障，是它该拦下来。 */

@@ -13,7 +13,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { blockerRows, cardKey, compareNote, formatDuration, formatPassRate,
-         hardwareNotice, plannedUtterances, runRefusal } from './benchmark.js';
+         hardwareNotice, plannedUtterances, plannedUtterancesForCases,
+         runRefusal } from './benchmark.js';
 import { normalizeInjection } from './benchmark-editor.js';
 
 test('依赖齐了就没有任何一条拦路的', () => {
@@ -489,4 +490,35 @@ test('scorecard 独立渲染 observations.physical 物理真值', () => {
   assert.match(html, /物理真值/);
   assert.match(html, /送达高台/);
   assert.match(html, /2\.34/);
+});
+
+test('plannedUtterances 支持 after_action 插话标签', () => {
+  const lines = plannedUtterances({
+    run: {
+      prompt: '抓起水瓶',
+      injections: [
+        { after_action: 2, delay: 3, text: '停一下' },
+        { after_action: 1, delay: 0, text: '改抓左边' },
+      ],
+    },
+  });
+  assert.equal(lines[1].label, '插话 · 第 2 个动作后 3 秒');
+  assert.equal(lines[2].label, '插话 · 第 1 个动作后');
+});
+
+test('plannedUtterancesForCases 多题套件带题名前缀，单题不加冗余前缀', () => {
+  const single = plannedUtterancesForCases([
+    { name: 'L1-01', payload: { test: { run: { prompt: '查电量' } } } },
+  ]);
+  assert.deepEqual(single, [{ label: '开场', text: '查电量' }]);
+
+  const suite = plannedUtterancesForCases([
+    { name: 'L1-01', payload: { test: { run: { prompt: '查电量' } } } },
+    { name: 'L3-01', payload: { test: { run: { prompt: '欢迎', injections: [{ at: 2, text: '别动' }] } } } },
+  ]);
+  assert.deepEqual(suite, [
+    { label: 'L1-01 · 开场', text: '查电量' },
+    { label: 'L3-01 · 开场', text: '欢迎' },
+    { label: 'L3-01 · 插话 · 第 2 秒', text: '别动' },
+  ]);
 });
