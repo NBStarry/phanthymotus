@@ -39,6 +39,7 @@
 容器名都会变，而工具名是契约的一部分。
 """
 
+import asyncio
 import json
 import os
 import platform
@@ -50,8 +51,10 @@ from urllib.parse import urlsplit
 
 import fastapi
 from fastapi import APIRouter, Query
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+import benchmark_episodes
 import benchmark_store
 import config
 import mcp_client
@@ -720,6 +723,33 @@ async def run_detail(run_id: str):
     if stored is None:
         raise fastapi.HTTPException(status_code=404, detail='unknown run')
     return stored
+
+
+def _episode_response(runs, format: str):
+    episodes = benchmark_episodes.iter_episodes(runs)
+    headers = {'Cache-Control': 'no-store'}
+    if format == 'jsonl':
+        lines = (json.dumps(row, ensure_ascii=False, separators=(',', ':')) + '\n'
+                 for row in episodes)
+        return StreamingResponse(lines, media_type='application/x-ndjson', headers=headers)
+    # 不经 jsonable_encoder 二次过滤，保留消息中的所有扩展字段。
+    return JSONResponse({'schema_version': benchmark_episodes.SCHEMA_VERSION,
+                         'episodes': list(episodes)}, headers=headers)
+
+
+@router.get('/runs/{run_id}/episodes')
+async def run_episodes(run_id: str, format: Literal['json', 'jsonl'] = 'json'):
+    """逐次导出已存会话；工具来自导出时的绑定，并非历史快照。"""
+    run = await run_detail(run_id)
+    return await asyncio.to_thread(_episode_response, [run], format)
+
+
+@router.get('/suites/{suite_run_id}/episodes')
+async def suite_episodes(suite_run_id: str, format: Literal['json', 'jsonl'] = 'json'):
+    """按批次内的运行顺序导出；JSONL 逐条发送，不汇集整批会话。"""
+    suite = await suite_detail(suite_run_id)
+    runs = (benchmark_store.get_run(run_id) for run_id in suite['run_ids'])
+    return await asyncio.to_thread(_episode_response, runs, format)
 
 
 @router.get('/runs/{run_id}/timeline')
