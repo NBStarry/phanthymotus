@@ -69,7 +69,7 @@ REPORT_TOOL = 'sim_report'
 
 # 轮询事实的间隔。事实是驱动侧累积的，问快了只是白问。
 _POLL_SECONDS = 2.0
-_SETTLE_TIMEOUT_S = 30.0
+_SETTLE_TIMEOUT_S = 90.0
 _SETTLE_POLL_S = 0.5
 
 # 运行期间世界的持有者。`sim_scenario` 的 `load`/`reset` 是 LLM 可调用的 action ——

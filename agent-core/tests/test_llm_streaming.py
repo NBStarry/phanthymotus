@@ -679,10 +679,7 @@ def test_reconsider_event_still_raises_round_reconsider_midstream():
 
 # ── 降级开关 ──────────────────────────────────────────────────────────────────
 
-def test_stream_can_be_turned_off():
-    """LLM_STREAM=0 回到非流式老路径，排查时可用。"""
-    llm_mod.STREAM_ENABLED = False
-
+def _blocking_client():
     fake = _FakeClient([])
 
     async def create(**kwargs):
@@ -692,10 +689,31 @@ def test_stream_can_be_turned_off():
         return type('R', (), {'choices': [choice], 'usage': None})()
 
     fake.chat.completions.create = create
+    return fake
+
+
+def test_stream_can_be_turned_off():
+    """LLM_STREAM=0 回到非流式老路径，排查时可用。"""
+    llm_mod.STREAM_ENABLED = False
+    fake = _blocking_client()
     msg = _call(fake)
     assert fake.kwargs['stream'] is False
     assert fake.kwargs['extra_body'] == llm_mod.THINKING_OFF_EXTRA
     assert msg == {'role': 'assistant', 'content': 'hi'}
+
+
+@pytest.mark.parametrize('stream', [True, False])
+@pytest.mark.parametrize('tools', [[], [{'type': 'function', 'function': {'name': 'lookup'}}]])
+def test_tools_sent_only_when_nonempty(stream, tools):
+    llm_mod.STREAM_ENABLED = stream
+    fake = _FakeClient([_chunk('hi')]) if stream else _blocking_client()
+    msg = asyncio.run(_client(fake)(message_list=[], tool_list=tools))
+    assert msg['content'] == 'hi'
+    assert fake.kwargs['stream'] is stream
+    if tools:
+        assert fake.kwargs['tools'] == tools
+    else:
+        assert 'tools' not in fake.kwargs
 
 
 if __name__ == '__main__':

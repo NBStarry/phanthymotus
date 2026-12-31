@@ -755,7 +755,7 @@ class Client():
             kwargs = dict(
                 model=model,
                 messages=message_list,
-                tools=tool_list,
+                **({'tools': tool_list} if tool_list else {}),
                 max_tokens=10240,
                 stream=True,
                 **_extra(client, think_mode),
@@ -828,7 +828,7 @@ class Client():
                 response = await _create(client, model, url, dict(
                     model=model,
                     messages=message_list,
-                    tools=tool_list,
+                    **({'tools': tool_list} if tool_list else {}),
                     max_tokens=10240,
                     stream=False,
                     **_extra(client, think_mode),
