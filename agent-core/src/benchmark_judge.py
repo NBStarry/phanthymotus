@@ -20,13 +20,14 @@
 ## 解析不出来就记 error，不记 0 分
 
 模型回了一坨不是 JSON 的东西，最省事的处理是当成「没有通过任何一条」记 0 分。那是基准
-测试在撒谎：0 分的意思是「测了，没过」，而实际发生的是「没测成」。所以解析失败重试一次，
-再失败就把这次运行记成 `error` 并留下原始回复。
+测试在撒谎：0 分的意思是「测了，没过」，而实际发生的是「没测成」。解析失败或调用暂时
+出错时总共最多尝试三次，仍失败就把这次运行记成 `error` 并留下原始回复。
 """
 
 from __future__ import annotations
 
 import json
+import re
 
 import benchmark_case
 
@@ -46,6 +47,7 @@ SYSTEM = """你是具身智能体的评测裁判。你读一次运行的完整�
 4. 指标已经替你算好了，直接用，不要自己从事件流里重新估算时间。
 5. 涉及参考流程的那条要求，额外给 steps：逐步比对，每步 match=true/false，偏离的写明
    差异以及这个偏离是否合理（deviation_ok）。偏离不一定是错 —— 更优的顺序也是偏离。
+6. 核对电量回答时，以传感器快照的 battery_soc 为真值，不要把 agent 自己的回答当作测量证据。
 
 只输出 JSON，不要任何其它文字：
 {"verdicts": [{"id": "<要求 id>", "verdict": "pass|fail|unmeasurable",
@@ -74,6 +76,8 @@ def build_material(case: dict, observations: dict, facts: dict,
     track = json.dumps(agent_track or [], ensure_ascii=False, default=str)
 
     head = f'## 指标（已算好，直接用）\n{metrics}\n'
+    if snapshot := facts.get('sensor_snapshot'):
+        head += f'\n## 传感器快照（实测真值）\n{json.dumps(snapshot, ensure_ascii=False)}\n'
     spare = max(0, budget - len(head) - 400)
     per = spare // 3
     events, cut_e = _clip(events, per)
@@ -120,7 +124,7 @@ def parse(text: str) -> dict:
     宽容一点：模型爱在 JSON 外面包一层 ```json。但**只宽容包装，不宽容内容** ——
     猜一个缺失的 verdict 等于替它判了一次。
     """
-    raw = (text or '').strip()
+    raw = re.sub(r'<think>.*?</think>', '', text or '', flags=re.I | re.S).strip()
     if raw.startswith('```'):
         raw = raw.split('\n', 1)[-1]
         raw = raw.rsplit('```', 1)[0]
@@ -129,8 +133,13 @@ def parse(text: str) -> dict:
         raise ValueError('回复里没有 JSON 对象')
     data = json.loads(raw[start:end + 1])
 
+    entries = data.get('verdicts')
+    if not isinstance(entries, list):
+        raise ValueError('回复里没有判决列表')
     out: dict[str, dict] = {}
-    for entry in data.get('verdicts') or []:
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
         key = str(entry.get('id') or '')
         verdict = str(entry.get('verdict') or '')
         if not key or verdict not in VERDICTS:
@@ -181,32 +190,36 @@ async def judge(case: dict, observations: dict, facts: dict, agent_track: list,
     chosen = model or ((case.get('test') or {}).get('judge') or {}).get('model') or None
 
     last_error = ''
-    # 先给一个空的：`client.call` 自己抛 ValueError 的话，下面那条重试分支会去读
-    # `response` —— 没有这一行就是 UnboundLocalError，而它会把一个「调用失败」伪装成
-    # 一个莫名其妙的内部错误，真正的原因反而丢了。
-    response: dict = {}
-    for attempt in range(2):
+    raw = ''
+    for _ in range(3):
         try:
             response = await client.call(
                 messages, [],                      # 裁判不给工具
                 model_override=chosen,
                 caller_info={'agent_type': 'benchmark_judge'})
-            return {'items': to_items(case, parse(response.get('content') or '')),
-                    'model': chosen or _default_model(), 'error': '',
-                    'raw': ''}
-        except ValueError as exc:                  # 解析失败 —— 再给一次机会
+        except Exception as exc:                   # noqa: BLE001 — 调用失败不追加 JSON 纠错提示
+            last_error = f'{type(exc).__name__}: {exc}'
+            status = getattr(exc, 'status_code', None)
+            if isinstance(status, int) and 400 <= status < 500 and status not in (408, 409, 429):
+                break
+            continue
+
+        raw = str(response.get('content') or '')
+        try:
+            verdicts = parse(raw)
+        except ValueError as exc:
             last_error = str(exc)
             messages = messages + [
-                {'role': 'assistant', 'content': (response.get('content') or '')[:2000]},
+                {'role': 'assistant', 'content': raw[:2000]},
                 {'role': 'user', 'content': '上面不是合法 JSON。只输出 JSON 对象，'
                                             '不要任何其它文字。'}]
-        except Exception as exc:                   # noqa: BLE001 — 调用本身失败
-            last_error = f'{type(exc).__name__}: {exc}'
-            break
+            continue
+        return {'items': to_items(case, verdicts), 'model': chosen or _default_model(),
+                'error': '', 'raw': ''}
 
     # 记 error，**不记 0 分**。0 分的意思是「测了，没过」，而这里发生的是「没测成」。
     return {'items': [], 'model': chosen or _default_model(), 'error': last_error,
-            'raw': str(response.get('content') or '')[:2000]}
+            'raw': raw[:2000]}
 
 
 def _default_model() -> str:

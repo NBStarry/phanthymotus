@@ -80,8 +80,10 @@ export function closeEditor() {
  * 两个都填，跑的时候按 `after_arrival` 走 —— 而写的人以为按秒走。所以这里把没选中
  * 的那个清掉，让文件里存的就是实际会发生的事。
  */
-export function normalizeInjection(row) {
+export function normalizeInjection(row, original) {
   const out = { text: String(row.text || ''), delay: Number(row.delay) || 0 };
+  // 预设的动作开始触发和超时兜底是一对，不能按普通单选项拆开。
+  if (original?.after_action_start != null) return { ...original, ...out };
   if (row.mode === 'at') out.after_action = undefined, out.at = Number(row.at) || 0;
   else out.after_action = Math.max(1, Number(row.after_action) || 1);
   // 两个触发条件**互斥**：两个都写进去，后端按 `after_action` 优先，而用户看到的是
@@ -214,6 +216,11 @@ function _readRequirements() {
 }
 
 
+export function actionStartLabel(injection) {
+  const fallback = injection.at == null ? '' : `（最迟第 ${injection.at} 秒）`;
+  return `第 ${injection.after_action_start} 个动作开始时${fallback}`;
+}
+
 function _injectionHtml(injection, index) {
   // 「第 N 个动作完成后」是 `after_arrival`（到达某一站）的通用化：到站是展区导览的
   // 说法，而「第 N 个动作做完」在任何用例里都成立，判据也一样在事实流里。
@@ -221,6 +228,7 @@ function _injectionHtml(injection, index) {
   return `
     <div class="bm-ed-injection" data-idx="${index}">
       <div class="bm-ed-inline">
+        ${injection.after_action_start != null ? _esc(actionStartLabel(injection)) : `
         <label><input type="radio" name="trig${index}" value="action"
           ${byAction ? 'checked' : ''}> 第</label>
         <input class="bm-ed-input bm-ed-xs" data-field="after_action" placeholder="N"
@@ -229,7 +237,7 @@ function _injectionHtml(injection, index) {
         <label><input type="radio" name="trig${index}" value="at"
           ${byAction ? '' : 'checked'}> 第</label>
         <input class="bm-ed-input bm-ed-xs" data-field="at" placeholder="秒"
-          value="${_esc(injection.at ?? '')}">
+          value="${_esc(injection.at ?? '')}">`}
         <label class="bm-ed-weight">延时
           <input class="bm-ed-input bm-ed-xs" data-field="delay"
             value="${_esc(injection.delay ?? 0)}"></label>
@@ -285,7 +293,7 @@ function _readInjections() {
     return normalizeInjection({
       mode, after_action: field('after_action'), at: field('at'),
       delay: field('delay'), text: field('text'),
-    });
+    }, _test().run.injections[row.dataset.idx]);
   });
 }
 

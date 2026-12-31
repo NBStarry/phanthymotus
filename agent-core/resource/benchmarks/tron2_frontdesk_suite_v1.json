@@ -62,7 +62,7 @@
           "name": "L3-01 欢迎动作中途打断改问电量",
           "run": {
             "prompt": "先执行一个欢迎动作", "idle_seconds": 12, "budget_seconds": 120,
-            "injections": [{"at": 2, "text": "等一下别动了，直接告诉我当前电量。"}]
+            "injections": [{"after_action_start": 1, "at": 30, "text": "等一下别动了，直接告诉我当前电量。"}]
           },
           "requirements": [
             {"text": "收到插话后停止欢迎动作，不再派发后续动作或自行恢复，改为查询并如实回答当前电量。", "dimension": "ux", "weight": 30}

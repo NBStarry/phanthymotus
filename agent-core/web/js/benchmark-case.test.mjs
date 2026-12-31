@@ -475,6 +475,15 @@ test('formatPassRate 输出百分比和 k/N', () => {
   assert.equal(formatPassRate({ total_count: 0 }), '');
 });
 
+test('成功率按有效次数计算，旧记录排除异常，全部异常不显示百分比', () => {
+  const legacy = { pass_rate: 0.8, pass_count: 8, total_count: 10, error_count: 2 };
+  assert.equal(formatPassRate(legacy), '100% (8/8, 2异常)');
+  assert.equal(formatPassRate({ pass_rate: 1, pass_count: 8, valid_count: 8, error_count: 2 }),
+    '100% (8/8, 2异常)');
+  assert.equal(formatPassRate({ ...legacy, pass_rate: 0, pass_count: 0, error_count: 10 }), '');
+  assert.equal(formatPassRate({ pass_rate: null, valid_count: 0, error_count: 2 }), '');
+});
+
 test('formatDuration 处理正常值与空值', () => {
   assert.equal(formatDuration(12.34), '12.3s');
   assert.equal(formatDuration(0), '0.0s');
@@ -490,6 +499,14 @@ test('scorecard 独立渲染 observations.physical 物理真值', () => {
   assert.match(html, /物理真值/);
   assert.match(html, /送达高台/);
   assert.match(html, /2\.34/);
+});
+
+test('保存预设保留动作开始触发和 30 秒兜底，确认弹窗同时显示两者', () => {
+  const preset = { after_action_start: 1, at: 30, text: '请停下' };
+  const saved = normalizeInjection({ mode: 'action', text: '等一下', delay: '0' }, preset);
+  assert.deepEqual(saved, { ...preset, text: '等一下', delay: 0 });
+  const [line] = plannedUtterances({ run: { injections: [saved] } });
+  assert.equal(line.label, '插话 · 第 1 个动作开始时（最迟第 30 秒）');
 });
 
 test('plannedUtterances 支持 after_action 插话标签', () => {

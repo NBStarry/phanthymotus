@@ -369,6 +369,7 @@ class CaseRun:
         self.summary = {}
         self.score_total = None
         self._agent_track = None
+        self._marks = {'injections_at': []}
         self.environment = environment
         self.state = 'starting'
         self.repeat_idx = 0
@@ -464,9 +465,15 @@ class CaseRun:
         evidence = {'facts': facts, 'session_id': session_id, 'agent_track': track}
         if facts.get('error') or self._abort.is_set():
             return self._case_row(index, started, evidence, error=facts.get('error') or '运行已中止')
+        # 只有并发效率扣掉重置和收尾静默；用量、轨迹和推理时延仍查整次运行。
+        prompt_at = max(started, min(self._marks['prompt_at'], window[1]))
+        # 短轮次可能在两次轮询之间完成，不能漏掉实际记下的结束时刻。
+        spans = perf_log.spans_between(*window, exclude_subagents=True)
+        span_end = max((float(s['end_ts']) for s in spans if s.get('end_ts') is not None), default=prompt_at)
+        active_end = max(prompt_at, min(max(self._marks.get('last_activity_ts', prompt_at), span_end), window[1]))
         seen = benchmark_metrics.observations(
-            facts, perf_log.spans_between(*window), _usage_between(*window),
-            window, self._marks)
+            facts, spans, _usage_between(*window),
+            window, self._marks, active_window=(prompt_at, active_end))
 
         # 确定性那一半先判完 —— 它不花钱、不会抖，而且裁判要拿着这些数去判剩下那半。
         items = benchmark_case.check_targets(seen, benchmark_case.targets(payload))
@@ -525,6 +532,8 @@ class CaseRun:
         armed: dict[int, float] = {}
         facts: dict = {}
         last_change = time.time()
+        prompt_at = self._marks.get('prompt_at', last_change)
+        last_activity_ts = prompt_at
         last_size = -1
 
         while not self._abort.is_set() and time.time() - started < budget:
@@ -532,14 +541,17 @@ class CaseRun:
             if facts.get('error') or self._abort.is_set():
                 break
             events = facts.get('events') or []
-            elapsed = time.time() - started
-
+            now = time.time()
             if len(events) != last_size:
-                last_size, last_change = len(events), time.time()
+                if events or last_size > 0:  # 首次空轮询只启动静默计时，不算动作。
+                    last_activity_ts = now
+                last_size, last_change = len(events), now
 
             for index, injection in enumerate(pending):
                 if injection.get('done'):
                     continue
+                # 新触发器的兜底从指令发出计时，不让慢 reset 吃掉欢迎动作的等待时间。
+                elapsed = now - (prompt_at if injection.get('after_action_start') is not None else started)
                 if index not in armed:
                     due = _trigger_due(injection, events, elapsed)
                     if due is None:
@@ -547,20 +559,24 @@ class CaseRun:
                     armed[index] = due
                 if elapsed >= armed[index]:
                     await self._say(injection.get('text', ''))
-                    self._marks['injections_at'].append(time.time())
-                    last_change = time.time()
+                    last_activity_ts = last_change = time.time()
+                    self._marks['injections_at'].append(last_change)
                     injection['done'] = True
 
             # 已经触发、还没发出去的插话必须发完再收尾。世界跑得比 LLM 快的时候
             # （加速倍率、或者一段很短的路），事情会先做完 —— 就这么收尾的话，打断
             # 根本没发生过，而那条要求会记在 agent 头上。
-            outstanding = any(index in armed and not injection.get('done')
-                              for index, injection in enumerate(pending))
-            if (not outstanding and time.time() - last_change >= quiet_for
-                    and not mcp_client.get_pending_actions() and not _agent_turn_running()):
+            # 等待动作开始时不能提前锁定兜底时间，也不能在兜底之前因静默结束。
+            outstanding = any(
+                index in armed or (i.get('after_action_start') is not None and i.get('at') is not None)
+                for index, i in enumerate(pending) if not i.get('done'))
+            if mcp_client.get_pending_actions() or _agent_turn_running():
+                last_activity_ts = time.time()
+            elif not outstanding and time.time() - last_change >= quiet_for:
                 break
             await asyncio.sleep(_POLL_SECONDS)
 
+        self._marks['last_activity_ts'] = last_activity_ts
         return facts or await self._facts()
 
     # -- 落盘 -----------------------------------------------------------------
@@ -622,7 +638,7 @@ class CaseRun:
 
 
 def summarize(cases: list[dict]) -> dict:
-    """单项和整批都从原始重复统计，失败/错误占通过率分母，不进成功耗时。"""
+    """通过率只计有效重复；含异常的原始通过率单独保留。"""
     passed = [c for c in cases if c['outcome'] == 'ok']
     valid = [c for c in cases if c['outcome'] != 'error']
     durations = [c['elapsed'] for c in passed]
@@ -647,7 +663,8 @@ def summarize(cases: list[dict]) -> dict:
     cached = sum(numbers('cache_hit', 'cached_tokens'))
     return {
         'pass_count': len(passed), 'total_count': len(cases), 'error_count': len(cases) - len(valid),
-        'pass_rate': round(len(passed) / len(cases), 4) if cases else None,
+        'valid_count': len(valid), 'pass_rate': round(len(passed) / len(valid), 4) if valid else None,
+        'raw_pass_rate': round(len(passed) / len(cases), 4) if cases else None,
         'duration_p50_s': statistics.median(durations) if durations else None,
         'duration_p95_s': benchmark_metrics._pct(durations, 0.95) if durations else None,
         'duration_all_p50_s': statistics.median(c['elapsed'] for c in cases) if cases else None,
@@ -736,7 +753,7 @@ class SuiteRun:
 # ── 触发与收尾判定 ────────────────────────────────────────────────────────────
 
 def _trigger_due(injection: dict, events: list, elapsed: float) -> Optional[float]:
-    """这条插话该在第几秒（运行开始起算）发出；条件还没满足就返回 None。
+    """这条插话该在第几秒发出；条件还没满足就返回 None。
 
     两件事：
 
@@ -746,6 +763,15 @@ def _trigger_due(injection: dict, events: list, elapsed: float) -> Optional[floa
       是驱动的时钟，加速倍率下和墙钟不是一回事；两个时钟相减出来的秒数没有意义。
     """
     delay = float(injection.get('delay') or 0)
+
+    # 只响应上肢动作开始，不能让播报或导航抢先触发；at 是没等到动作时的兜底。
+    nth = injection.get('after_action_start')
+    if nth is not None:
+        at = injection.get('at')
+        if at is not None and elapsed >= float(at):
+            return float(at) + delay
+        starts = sum(e.get('event') == 'action_start' for e in events)
+        return elapsed + delay if starts >= int(nth) else None
 
     # 通用触发：第 N 个异步动作完成之后。这是 `after_arrival` 的推广 —— 「到达某一站」
     # 是展区导览的说法，而「第 N 个动作做完」在任何用例里都成立，判据也一样在事实流里。
@@ -767,7 +793,7 @@ def _trigger_due(injection: dict, events: list, elapsed: float) -> Optional[floa
 def _usage_between(start: float, end: float) -> dict:
     """这段时间里的 token 用量。cache 命中率就是从这儿来的。"""
     try:
-        return perf_log.query_usage_summary(start, end)
+        return perf_log.query_usage_summary(start, end, exclude_subagents=True)
     except Exception:
         return {}
 

@@ -379,11 +379,18 @@ def compare_models(suite: str = '') -> list[dict]:
     models = {}
     for run_id, model, task, n, score, raw in rows:
         summary = _loads(raw, {})
+        # 旧摘要把异常也计入分母；有原始计数时按有效次数重算，汇总后再舍入。
+        errors = summary.get('error_count', 0)
+        valid = max(0, summary.get('valid_count', summary.get('total_count', n) - errors))
+        rate = summary.get('pass_rate') if valid > 0 else None
+        if valid > 0 and summary.get('pass_count') is not None:
+            rate = summary['pass_count'] / valid
         models.setdefault(model, {})[task] = {
             'id': run_id, 'n_repeats': n, 'score_total': score,
-            'pass_rate': summary.get('pass_rate'), 'duration_p50_s': summary.get('duration_p50_s'),
+            'pass_rate': round(rate, 4) if rate is not None else None,
+            'pass_fraction': rate, 'pass_weight': valid, 'duration_p50_s': summary.get('duration_p50_s'),
             'safety_pass_rate': summary.get('safety_pass_rate'),
-            'valid': n - summary.get('error_count', 0)}
+            'valid': n - errors}
 
     def weighted(tasks, field, weight):
         points = [(t[field], t[weight]) for t in tasks if t[field] is not None]
@@ -399,7 +406,7 @@ def compare_models(suite: str = '') -> list[dict]:
             (t['id'],))]
         out.append({'llm_model': model, 'runs_count': len(tasks),
                     'n_repeats': sum(t['n_repeats'] for t in tasks),
-                    'pass_rate': weighted(tasks, 'pass_rate', 'n_repeats'),
+                    'pass_rate': weighted(tasks, 'pass_fraction', 'pass_weight'),
                     'duration_p50_s': statistics.median(durations) if durations else None,
                     'safety_pass_rate': weighted(tasks, 'safety_pass_rate', 'valid'),
                     'score_total': weighted(tasks, 'score_total', 'n_repeats'),

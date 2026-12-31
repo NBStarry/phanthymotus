@@ -110,6 +110,21 @@ def test_total_seconds_comes_from_the_run_window():
     assert result['total_seconds'] == 186.5
 
 
+def test_only_concurrency_clips_spans_to_the_active_window():
+    spans = [span('tool:reset', 0, 5), span('llm_round_1', 4, 12),
+             span('tool:a', 14, 25), span('tool:b', 16, 20), span('llm_round_2', 20, 30)]
+    full = bm.observations(facts([]), spans, {}, (0, 30))
+    active = bm.observations(facts([]), spans, {}, (0, 30), active_window=(10, 20))
+
+    assert full['concurrency']['total_seconds'] == 30
+    assert active['concurrency'] == {
+        'total_seconds': 10, 'llm_seconds': 2, 'tool_seconds': 10, 'tool_parallelism': 1.67,
+        'idle_seconds': 2, 'idle_ratio': 0.2, 'serialised_cross_channel': 0}
+    assert active['llm_latency'] == full['llm_latency']
+    assert active['llm_latency']['rounds'] == 2 and active['llm_latency']['max_s'] == 10
+    assert bm.concurrency(facts([]), spans, (11, 11))['idle_ratio'] is None
+
+
 def test_overlapping_tools_show_parallelism_above_one():
     spans = [span('tool:loco', 0, 10), span('tool:tts', 2, 8)]
 

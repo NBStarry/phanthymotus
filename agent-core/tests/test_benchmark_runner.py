@@ -336,6 +336,17 @@ def test_the_old_after_arrival_trigger_still_works():
         {'after_arrival': 'P5', 'delay': 6.0}, arrived, 30.0) == 36.0
 
 
+def test_action_start_trigger_is_distinct_from_completion_and_timeout():
+    trigger = {'after_action_start': 1, 'at': 30}
+    events = [{'event': 'nav_start'}, {'event': 'speak_start'}, {'event': 'action_done'}]
+    assert benchmark_runner._trigger_due(trigger, events, 29.9) is None
+    assert benchmark_runner._trigger_due(trigger, events, 30) == 30
+    events.append({'event': 'action_start'})
+    assert benchmark_runner._trigger_due(trigger, events, 5) == 5
+    assert benchmark_runner._trigger_due({'after_action_start': 2}, events, 31) is None
+    assert benchmark_runner._trigger_due({'after_action': 1}, events[-1:], 5) is None
+
+
 # ── 一次完整跑动 ──────────────────────────────────────────────────────────────
 
 @pytest.fixture

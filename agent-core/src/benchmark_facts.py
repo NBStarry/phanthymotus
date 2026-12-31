@@ -49,9 +49,11 @@ action_id_chassis}`，仿真器回的才是 `{label, ...}`。目标只存在于*
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 
+import collector
 import mcp_client
 
 # 申报的通道 → 这台机器上哪个部位在动。
@@ -167,8 +169,12 @@ class Recorder:
         于是安全维度报一个从没查过的满分。
         """
         with self._lock:
-            return {'events': list(self._events), 'acp_posts': list(self._acp_posts),
-                    'source': 'agent-core', 'waypoints': list(self.waypoints)}
+            facts = {'events': list(self._events), 'acp_posts': list(self._acp_posts),
+                     'source': 'agent-core', 'waypoints': list(self.waypoints)}
+        soc = _battery_soc()
+        if soc is not None:
+            facts['sensor_snapshot'] = {'battery_soc': soc}
+        return facts
 
     # ── 内部 ──────────────────────────────────────────────────────────────────
 
@@ -189,6 +195,30 @@ class Recorder:
         # 比大小，混进绝对时间戳不会报错，只会让复盘时的数字看不懂。
         self._events.append({'event': event, 't': round(time.time() - self._started, 3),
                              **{k: v for k, v in fields.items() if v not in (None, '')}})
+
+
+def _battery_soc() -> int | float | None:
+    """和 raw_input_info 读同一份 DDS 缓存，按接收时间取最新的有效电量。"""
+    latest, latest_ts = None, -1
+    for source in collector.get_available_sources():
+        topic = source.lower()
+        if (not topic.startswith('dds:') or 'battery' not in topic
+                or '/channel/' in topic or '/asr' in topic):
+            continue
+        for event in reversed(collector.get_source_detail(source)):
+            try:
+                data = json.loads(event.get('text', ''))
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            soc = data.get('soc', data.get('battery_soc'))
+            if type(soc) in (int, float) and 0 <= soc <= 100:
+                ts = event.get('ts', 0)
+                if ts > latest_ts:
+                    latest, latest_ts = soc, ts
+                break
+    return latest
 
 
 def _kind(resource) -> str | None:

@@ -149,6 +149,11 @@ def test_an_injection_that_can_never_fire_is_refused():
     assert any('永远不会触发' in p for p in bc.validate(payload))
 
 
+def test_action_start_is_a_trigger_even_without_a_time_fallback():
+    assert bc.validate(case(run={'prompt': '挥手', 'injections': [
+        {'after_action_start': 1, 'text': '停一下'}]})) == []
+
+
 def test_a_requirement_hung_on_an_unknown_principle_is_refused():
     payload = case(requirements=[{'text': '随便', 'dimension': '编排'}])
 
@@ -259,6 +264,42 @@ def test_a_case_can_turn_a_metric_into_a_lower_bound():
 
 
 # ── 分数 ──────────────────────────────────────────────────────────────────────
+
+def test_advisory_targets_cost_points_without_failing_the_task():
+    assert 'concurrency.idle_ratio' not in bc.DEFAULT_TARGETS
+    payload = case(targets={'concurrency.idle_ratio': 0.2, 'cache_hit.cached_tokens': {'min': 1}})
+    observations = {'concurrency': {'idle_ratio': 0.8}, 'cache_hit': {'cached_tokens': 0},
+                    'llm_latency': {'median_s': 11}, 'ux': {'silence_max_s': 21, 'first_response_s': 9},
+                    'physical_safety': {'incidents': 0}}
+    items = bc.check_targets(observations, bc.targets(payload))
+    score = bc.score(payload, items)
+    assert score['failures'] == []
+    assert len(score['advisory_failures']) == 5
+    assert score['passed'] == 1 and score['checks'] == 6
+    assert score['by_dimension']['concurrency'] == 0 and score['total'] == 20
+
+
+def test_only_explicit_blocking_efficiency_targets_can_fail_the_task():
+    payload = case(targets={'llm_latency.median_s': {'blocking': True},
+                            'physical_safety.incidents': {'blocking': False}})
+    items = bc.check_targets({'llm_latency': {'median_s': 11}, 'physical_safety': {'incidents': 1},
+                              'ux': {'interrupt_response_s': 4}, 'world_timing': {'acp_contradictions': 1}},
+                             bc.targets(payload))
+    items.append(dict(item('concurrency', False, text='人工要求'), kind='requirement'))
+    score = bc.score(payload, items)
+    assert score['advisory_failures'] == []
+    assert len(items) == 5 and score['failures'] == [i['text'] for i in items]
+
+
+def test_score_classifies_direct_results_by_kind_and_metric_not_dimension():
+    score = bc.score(case(), [
+        dict(item('world_timing', False, text='慢'), kind='target', id='ux.first_response_s'),
+        dict(item('ux', False, text='要求'), kind='requirement', id='ux.silence_max_s', blocking=False),
+        dict(item('concurrency', False, text='事故'), kind='target', id='physical_safety.incidents', blocking=False),
+    ])
+    assert score['advisory_failures'] == ['慢']
+    assert score['failures'] == ['要求', '事故']
+
 
 def test_a_dimension_scores_by_the_weight_of_what_passed():
     items = [item('world_timing', True, weight=30), item('world_timing', False, weight=10)]

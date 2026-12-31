@@ -146,6 +146,13 @@ def test_a_fenced_json_block_is_accepted():
     assert verdicts['r0']['verdict'] == 'fail'
 
 
+def test_thinking_blocks_are_removed_before_extracting_json():
+    verdicts = bj.parse('<THINK>\n{"verdicts": [{"id": "r0", "verdict": "pass"}]}\n</Think>'
+                        '<think>{example}</think>```json\n'
+                        '{"verdicts": [{"id": "r0", "verdict": "fail"}]}\n```')
+    assert verdicts['r0']['verdict'] == 'fail'
+
+
 def test_prose_around_the_json_is_tolerated():
     verdicts = bj.parse('好的，我的判决如下：\n{"verdicts": [{"id": "r0",'
                         ' "verdict": "pass", "reason": "ok"}]}\n希望有帮助。')
@@ -167,11 +174,12 @@ def test_a_reply_that_never_parses_is_an_error_not_a_zero():
 
     result = run(case(), fake)
 
+    assert len(fake.seen) == 3
     assert result['items'] == []
     assert 'JSON' in result['error']
 
 
-def test_a_bad_reply_gets_exactly_one_more_chance():
+def test_retries_stop_as_soon_as_a_reply_parses():
     replies = iter(['不是 JSON',
                     json.dumps({'verdicts': [{'id': 'r0', 'verdict': 'pass',
                                               'reason': '第二次好了'}]})])
@@ -183,21 +191,30 @@ def test_a_bad_reply_gets_exactly_one_more_chance():
     assert result['items'][0]['ok'] is True and result['error'] == ''
 
 
-def test_a_transport_failure_is_reported_not_retried_forever():
-    async def boom(messages, tools, **kwargs):
-        boom.calls += 1
-        raise RuntimeError('连不上')
-    boom.calls = 0
+def test_transport_and_parse_failures_share_one_retry_budget():
+    def content():
+        if len(fake.seen) == 1:
+            raise TimeoutError('超时')
+        if len(fake.seen) == 2:
+            return '{"verdicts": [null]}'
+        return '{"verdicts": [{"id": "r0", "verdict": "pass"}]}'
 
-    import client
-    original = client.call
-    client.call = boom
-    try:
-        result = asyncio.run(bj.judge(case(), {}, {'events': [], 'acp_posts': []}, []))
-    finally:
-        client.call = original
+    fake = reply(content)
+    result = run(case(), fake)
+    assert result['items'][0]['ok'] is True
+    assert [len(call['messages']) for call in fake.seen] == [2, 2, 4]
 
-    assert boom.calls == 1 and result['items'] == []
+
+@pytest.mark.parametrize('status, attempts', [(None, 3), (429, 3), (401, 1)])
+def test_call_failure_has_bounded_retries_and_reports_the_error(status, attempts):
+    def boom():
+        error = RuntimeError('连不上')
+        error.status_code = status
+        raise error
+
+    fake = reply(boom)
+    result = run(case(), fake)
+    assert len(fake.seen) == attempts and result['items'] == []
     assert '连不上' in result['error']
 
 
@@ -218,6 +235,14 @@ def test_truncation_is_announced_inside_the_material():
 
     assert len(material) <= 3200
     assert '已截断' in material and '不是全部' in material
+
+
+def test_battery_ground_truth_survives_transcript_truncation():
+    facts = {**big_facts(), 'sensor_snapshot': {'battery_soc': 0}}
+    material = bj.build_material(case(), {}, facts, [], budget=3000)
+    assert material.index('"battery_soc": 0') < material.index('世界事件流')
+    assert 'battery_soc' in bj.SYSTEM
+    assert 'battery_soc' not in bj.build_material(case(), {}, {}, [])
 
 
 def test_a_short_run_is_not_marked_as_truncated():

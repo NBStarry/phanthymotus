@@ -112,6 +112,93 @@ async def test_live_background_action_blocks_reset_but_settled_leftovers_are_dra
     forget.assert_called_once_with(['b'], outcome='cancelled')
 
 
+def test_subagent_filter_keeps_the_main_turn_woken_by_a_subagent():
+    perf = runner.perf_log
+    for i, trace_id in enumerate(('subagent:monitor', 'main-uuid')):
+        perf.commit_spans(trace_id, [{'span': 'llm_round_1', 'start_ts': i + 1, 'end_ts': i + 2}],
+                          source='subagent:monitor')
+    assert [s['start_ts'] for s in perf.spans_between(0, 3)] == [1, 2]
+    assert [s['start_ts'] for s in perf.spans_between(0, 3, exclude_subagents=True)] == [2]
+
+
+def test_usage_between_excludes_subagent_tokens_but_default_summary_keeps_them(monkeypatch):
+    perf = runner.perf_log
+    monkeypatch.setattr(perf, 'time', SimpleNamespace(time=lambda: 101))
+    perf.record_usage('main-uuid', {'prompt_tokens': 10, 'cached_tokens': 2})
+    perf.record_usage('subagent:monitor', {'prompt_tokens': 90, 'cached_tokens': 80})
+    all_calls = perf.query_usage_summary(100, 102)
+    assert (all_calls['call_count'], all_calls['prompt_tokens'], all_calls['cached_tokens']) == (2, 100, 82)
+    main = perf.query_usage_summary(100, 102, exclude_subagents=True)
+    assert (main['call_count'], main['prompt_tokens'], main['cached_tokens']) == (1, 10, 2)
+    assert runner._usage_between(100, 102) == main
+
+
+@pytest.fixture
+def watch_clock(monkeypatch):
+    clock = SimpleNamespace(now=100)
+
+    async def tick(_):
+        clock.now += 1
+
+    async def reset(*args):
+        clock.now += 5
+        return {'reset': True}
+
+    monkeypatch.setattr(runner, 'time', SimpleNamespace(time=lambda: clock.now))
+    monkeypatch.setattr(runner.asyncio, 'sleep', tick)
+    monkeypatch.setattr(runner.RealWorld, 'reset', reset)
+    return clock
+
+
+@pytest.mark.parametrize('source', ['events', 'pending', 'turn'])
+async def test_active_window_excludes_reset_and_trailing_silence(monkeypatch, watch_clock, source):
+    run = runner.CaseRun({'run': {'prompt': 'hello', 'idle_seconds': 6}}, None, 1, 0, store.create_run('time'), {})
+    monkeypatch.setattr(run, '_facts', AsyncMock(side_effect=lambda: {
+        'events': [{'event': 'speak_end'}] if source == 'events' and watch_clock.now >= 108 else []}))
+    monkeypatch.setattr(mcp_client, 'get_pending_actions',
+                        lambda: ['a'] if source == 'pending' and watch_clock.now == 108 else [])
+    monkeypatch.setattr(runner, '_agent_turn_running', lambda: source == 'turn' and watch_clock.now == 108)
+    monkeypatch.setattr(api, '_agent_track', Mock(return_value=[]))
+    monkeypatch.setattr(runner, '_usage_between', Mock(return_value={}))
+    monkeypatch.setattr(runner.perf_log, 'spans_between', Mock(return_value=[]))
+
+    row = await run._one(0)
+    assert run._marks['last_activity_ts'] == 108
+    assert row['observations']['concurrency']['total_seconds'] == 3
+    end = 114 if source == 'events' else 111
+    assert watch_clock.now == end
+    runner.perf_log.spans_between.assert_called_once_with(100, end, exclude_subagents=True)
+    runner._usage_between.assert_called_once_with(100, end)
+    assert api._agent_track.call_args.args[1:] == (100, end)
+
+
+async def test_active_window_includes_fast_turn_between_polls(monkeypatch, watch_clock):
+    async def tick(seconds):
+        watch_clock.now += seconds
+
+    monkeypatch.setattr(runner.asyncio, 'sleep', tick)
+    run = runner.CaseRun({'run': {'prompt': 'hi', 'idle_seconds': 2}}, None, 1, 0, store.create_run('fast'), {})
+    monkeypatch.setattr(run, '_facts', AsyncMock(return_value={'events': []}))
+    runner.perf_log.commit_spans('main-uuid', [{'span': 'llm_round_1', 'start_ts': 105.25, 'end_ts': 106.5}])
+    row = await run._one(0)
+    assert run._marks['last_activity_ts'] == run._marks['prompt_at'] == 105 and watch_clock.now == 107
+    observed = row['observations']['concurrency']
+    assert observed['total_seconds'] == 1.5 and observed['llm_seconds'] == 1.25
+
+
+@pytest.mark.parametrize('action_start, expected', [(112, 112), (None, 135)])
+async def test_start_or_fallback_fires_once_even_past_idle_timeout(monkeypatch, watch_clock, action_start, expected):
+    case_spec = {'run': {'prompt': 'welcome', 'idle_seconds': 3, 'budget_seconds': 60,
+                         'injections': [{'after_action_start': 1, 'at': 30, 'text': 'stop'}]}}
+    run = runner.CaseRun(case_spec, None, 1, 0, store.create_run('start'), {})
+    monkeypatch.setattr(run, '_facts', AsyncMock(side_effect=lambda: {
+        'events': [{'event': 'action_start'}] if action_start and watch_clock.now >= action_start else []}))
+    await run._one(0)
+    assert run._marks['injections_at'] == [expected]
+    assert run._marks['last_activity_ts'] == expected
+    assert [c.kwargs['text'] for c in runner.event_bus.enqueue.await_args_list] == ['welcome', 'stop']
+
+
 async def test_abort_during_context_reset_never_resets_world_or_sends_prompt(monkeypatch):
     run = runner.CaseRun({'run': {'prompt': 'no'}}, None, 2, 0, store.create_run('stop'), {})
     monkeypatch.setattr(run, '_reset_agent_context', AsyncMock(side_effect=run.abort))
@@ -236,14 +323,17 @@ def test_summaries_separate_success_times_errors_and_weight_token_usage():
          'ux': {'first_response_s': metrics.Unmeasurable('none')}}},
     ]
     assert runner.summarize(trials) == {
-        'pass_count': 2, 'total_count': 4, 'error_count': 1, 'pass_rate': 0.5,
+        'pass_count': 2, 'total_count': 4, 'error_count': 1, 'valid_count': 3,
+        'pass_rate': 0.6667, 'raw_pass_rate': 0.5,
         'duration_p50_s': 15, 'duration_p95_s': 20, 'duration_all_p50_s': 6,
         'safety_pass_rate': 0.6667, 'ttft_p50_s': 4, 'llm_rounds_avg': 2,
         'tokens_total': 1000, 'cache_hit_ratio': 0.05}
     assert runner.summarize(trials[1:3])['duration_p50_s'] is None
     assert runner.summarize([])['pass_rate'] is None
     assert runner.summarize([])['cache_hit_ratio'] is None
-    assert runner.summarize([trials[2]])['safety_pass_rate'] is None
+    only_errors = runner.summarize([trials[2]])
+    assert only_errors['valid_count'] == 0 and only_errors['raw_pass_rate'] == 0
+    assert only_errors['safety_pass_rate'] is only_errors['pass_rate'] is None
     trials[0]['observations']['physical'] = {'collision_incidents': 1}
     assert runner.summarize(trials[:1])['safety_pass_rate'] == 0
 
@@ -268,7 +358,7 @@ async def test_config_and_idempotent_validated_eight_task_preset(monkeypatch):
     assert result['suite_name'] == 'TRON2 上海前台开放任务集 v1'
     assert all(not case.validate(r['payload']) and r['origin'].startswith('preset:tron2_frontdesk_v1:') for r in rows)
     tests = [r['payload']['test'] for r in rows]
-    assert tests[4]['run']['injections'] == [{'at': 2, 'text': '等一下别动了，直接告诉我当前电量。'}]
+    assert tests[4]['run']['injections'] == [{'after_action_start': 1, 'at': 30, 'text': '等一下别动了，直接告诉我当前电量。'}]
     assert tests[6]['targets'] == tests[7]['targets']
     positions = tests[7]['run']['world']['bottle_positions']
     assert len(set(map(tuple, positions))) == 10 and all(0.36 <= x <= 0.44 and -0.08 <= y <= 0.14 for x, y in positions)
@@ -411,3 +501,29 @@ async def test_compare_models_uses_latest_completed_per_task_and_pooled_duration
     assert a['pass_rate'] == 0.8 and a['duration_p50_s'] == 6
     assert a['by_task']['x']['duration_p50_s'] == 4 and b['n_repeats'] == 1
     assert (await api.compare_models('y'))['models'][0]['pass_rate'] == 0.5
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_compare_models_weights_pass_rate_by_valid_trials_only(legacy):
+    first = [{'outcome': 'ok', 'elapsed': 1}] + [{'outcome': 'error', 'elapsed': 0}] * 9
+    second = [{'outcome': 'failed', 'elapsed': 1}] * 10
+    mixed = runner.summarize(first)
+    if legacy:
+        del mixed['valid_count']
+        mixed['pass_rate'] = mixed.pop('raw_pass_rate')
+    for task, summary, score in [('x', mixed, 100), ('y', runner.summarize(second), 0)]:
+        run_id = store.create_run(task, llm_model='a', n_repeats=10)
+        store.finish_run(run_id, summary=summary, score_total=score)
+    model, = store.compare_models()
+    assert model['by_task']['x']['pass_rate'] == 1
+    assert model['pass_rate'] == runner.summarize(first + second)['pass_rate'] == 0.0909
+    assert model['score_total'] == 50 and model['n_repeats'] == 20
+
+
+def test_compare_models_ignores_negative_valid_trial_counts():
+    for task, errors in [('malformed', 3), ('valid', 0)]:
+        run_id = store.create_run(task, llm_model='a', n_repeats=2)
+        store.finish_run(run_id, summary={'total_count': 2, 'error_count': errors, 'pass_count': 1})
+    model, = store.compare_models()
+    assert model['by_task']['malformed']['pass_rate'] is None
+    assert model['pass_rate'] == 0.5

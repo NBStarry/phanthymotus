@@ -25,7 +25,7 @@
  */
 
 import { showToast } from './toast.js';
-import { initEditor, openEditor } from './benchmark-editor.js';
+import { actionStartLabel, initEditor, openEditor } from './benchmark-editor.js';
 import { initTimeline, openTimeline } from './benchmark-timeline.js';
 
 // `auth.js` patches window.fetch to attach the Bearer token, so plain fetch is
@@ -276,7 +276,7 @@ function _caseCard(c) {
   ].filter(Boolean).join(' · ');
   // 分数贴着用例本身 ——「这个用例现在多少分」是打开面板的第一个问题，
   // 让它只活在右栏历史里，等于要人自己把两边对起来。
-  const pr = c.last?.summary?.pass_rate;
+  const pr = _passInfo(c.last?.summary).rate;
   const last = c.last
     ? `<span class="bm-card-score">${
         pr != null ? `${Math.round(pr * 100)}%` : (c.last.score_total ?? '—')
@@ -630,11 +630,17 @@ export function plannedUtterances(testBlock) {
   const lines = [];
   if (run.prompt) lines.push({ label: '开场', text: run.prompt });
   (run.injections || []).forEach((injection) => {
-    const when = injection.after_arrival
-      ? `到达 ${injection.after_arrival} 后 ${injection.delay || 0} 秒`
-      : injection.after_action != null
-        ? `第 ${injection.after_action} 个动作后${injection.delay ? ` ${injection.delay} 秒` : ''}`
-        : `第 ${injection.at ?? '?'} 秒`;
+    const delay = injection.delay ? ` ${injection.delay} 秒` : '';
+    let when;
+    if (injection.after_action_start != null) {
+      when = actionStartLabel(injection) + (delay ? `，延时${delay}` : '');
+    } else if (injection.after_action != null) {
+      when = `第 ${injection.after_action} 个动作后${delay}`;
+    } else if (injection.after_arrival) {
+      when = `到达 ${injection.after_arrival} 后 ${injection.delay || 0} 秒`;
+    } else {
+      when = `第 ${injection.at ?? '?'} 秒`;
+    }
     lines.push({ label: `插话 · ${when}`, text: injection.text || '' });
   });
   return lines;
@@ -798,12 +804,13 @@ async function _poll() {
   }
   const cases = data.cases || [];
   const done = view.done;
+  const progress = _passInfo(data.summary);
   const sr = data.suite_run || null;
   const suiteBanner = sr
     ? `<div class="bm-suite-pills">
          <span class="bm-suite-pill">套件 ${sr.case_index + 1}/${sr.case_total}：${_esc(sr.current_case_name || '')}</span>
          ${(sr.completed_runs || []).map((cr) => {
-           const pr = cr.summary?.pass_rate;
+           const pr = _passInfo(cr.summary).rate;
            const cls = pr == null ? '' : (pr >= 0.8 ? ' bm-suite-pill--ok' : (pr < 0.5 ? ' bm-suite-pill--bad' : ''));
            return `<span class="bm-suite-pill${cls}">${_esc(cr.suite || '')} ${
              pr != null ? `${Math.round(pr * 100)}%` : (cr.score_total ?? '—')}</span>`;
@@ -815,7 +822,7 @@ async function _poll() {
     <div class="bm-progress-head">
       <span class="bm-state bm-state--${_esc(data.state)}">${_stateLabel(data.state)}</span>
       <span><b>${done}</b> / ${view.total} 次</span>
-      ${data.summary?.pass_rate != null ? `<span>成功率 <b>${Math.round(data.summary.pass_rate * 100)}%</b> (${data.summary.pass_count}/${data.summary.total_count})</span>` : ''}
+      ${progress.rate != null ? `<span>成功率 <b>${Math.round(progress.rate * 100)}%</b> (${_esc(progress.counts)})</span>` : ''}
       ${data.summary?.duration_p50_s != null ? `<span>P50 <b>${data.summary.duration_p50_s}s</b></span>` : ''}
       ${data.mean != null ? `<span>均分 <b>${data.mean}</b>${
         data.stdev != null ? ` ±${data.stdev}` : ''}<span class="bm-n">n=${data.n}</span></span>` : ''}
@@ -879,9 +886,20 @@ async function _offerRestore() {
 
 // ── 历史 ─────────────────────────────────────────────────────────────────────
 
+function _passInfo(summary) {
+  if (summary?.pass_rate == null) return {};
+  const errors = summary.error_count ?? 0;
+  const valid = summary.valid_count ?? (summary.total_count - errors);
+  if (!(valid > 0)) return {};
+  const passed = summary.pass_count ?? 0;
+  // 旧记录的成功率把异常也算进了分母，不能只替换显示的分母。
+  const rate = summary.valid_count == null && errors ? passed / valid : summary.pass_rate;
+  return { rate, counts: `${passed}/${valid}${errors ? `, ${errors}异常` : ''}` };
+}
+
 export function formatPassRate(summary) {
-  if (!summary || summary.pass_rate == null || !summary.total_count) return '';
-  return `${Math.round(summary.pass_rate * 100)}% (${summary.pass_count ?? 0}/${summary.total_count})`;
+  const { rate, counts } = _passInfo(summary);
+  return rate == null ? '' : `${Math.round(rate * 100)}% (${counts})`;
 }
 
 export function formatDuration(val) {
@@ -899,14 +917,15 @@ function _renderKpiStrip(run) {
   const el = document.getElementById('bm-kpi-strip');
   if (!el) return;
   const s = run?.summary || {};
-  if (!run || (s.pass_rate == null && run.score_total == null)) {
+  const { rate, counts } = _passInfo(s);
+  if (!run || (rate == null && run.score_total == null)) {
     el.classList.add('hidden');
     return;
   }
   el.classList.remove('hidden');
   el.innerHTML = `
     <div class="bm-kpi"><span class="bm-kpi-l">最近成功率</span>
-      <span class="bm-kpi-v">${s.pass_rate != null ? `${Math.round(s.pass_rate * 100)}%` : '—'}<span class="bm-kpi-sub">${s.total_count ? `${s.pass_count ?? 0}/${s.total_count}` : `n=${run.n_repeats}`}</span></span></div>
+      <span class="bm-kpi-v">${rate != null ? `${Math.round(rate * 100)}%` : '—'}<span class="bm-kpi-sub">${_esc(counts || `n=${run.n_repeats}`)}</span></span></div>
     <div class="bm-kpi"><span class="bm-kpi-l">成功耗时 P50 / P95</span>
       <span class="bm-kpi-v">${formatDuration(s.duration_p50_s)}<span class="bm-kpi-sub">/ ${formatDuration(s.duration_p95_s)}</span></span></div>
     <div class="bm-kpi"><span class="bm-kpi-l">安全零事故率</span>
@@ -943,7 +962,7 @@ async function _loadRuns() {
     <div class="bm-run-row" data-run="${_esc(r.id)}" title="点开查看这次运行的详情">
       <div class="bm-run-id">
         <div class="bm-run-when">${_time(r.started_at)}　${_esc(r.suite)}<span class="bm-run-badges">
-          ${pr ? `<span class="bm-badge${_badgeCls(r.summary?.pass_rate)}">${_esc(pr)}</span>` : ''}
+          ${pr ? `<span class="bm-badge${_badgeCls(_passInfo(r.summary).rate)}">${_esc(pr)}</span>` : ''}
           ${p50 != null ? `<span class="bm-badge">P50 ${formatDuration(p50)}</span>` : ''}
         </span></div>
         <span class="bm-run-config">${_esc(config) || '未记录配置'}</span>
@@ -980,12 +999,13 @@ async function _loadSuites() {
   }
   el.innerHTML = suites.map((st) => {
     const s = st.summary || {};
-    const pr = s.pass_rate != null ? `${Math.round(s.pass_rate * 100)}%` : '—';
+    const { rate } = _passInfo(s);
+    const pr = rate != null ? `${Math.round(rate * 100)}%` : '—';
     const children = (st.runs || []).map((cr) => {
       const cpr = formatPassRate(cr.summary);
       return `<div class="bm-suite-child" data-run="${_esc(cr.id)}" title="点开查看该题详情">
         <span>${_esc(cr.suite)}</span>
-        <span class="bm-badge${_badgeCls(cr.summary?.pass_rate)}">${_esc(cpr || `n=${cr.n_repeats}`)}</span>
+        <span class="bm-badge${_badgeCls(_passInfo(cr.summary).rate)}">${_esc(cpr || `n=${cr.n_repeats}`)}</span>
         <span>${formatDuration(cr.summary?.duration_p50_s)}</span>
         <span>${cr.score_total ?? '—'}</span>
       </div>`;
@@ -993,7 +1013,7 @@ async function _loadSuites() {
     return `<div class="bm-suite-card">
       <div class="bm-suite-head">
         <span class="bm-suite-name">${_esc(st.name)}</span>
-        <span class="bm-badge${_badgeCls(s.pass_rate)}">总成功率 ${pr}</span>
+        <span class="bm-badge${_badgeCls(rate)}">总成功率 ${pr}</span>
         ${s.duration_p50_s != null ? `<span class="bm-badge">P50 ${formatDuration(s.duration_p50_s)}</span>` : ''}
         <span class="bm-suite-meta">${_time(st.started_at)} · ${_esc(st.llm_model || '')} · ${st.case_count}题×${st.n_repeats}次</span>
       </div>

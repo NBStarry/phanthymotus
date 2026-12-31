@@ -18,6 +18,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))
 os.environ.setdefault('DB_PATH', os.path.join(tempfile.mkdtemp(), 'facts-test.db'))
 
 import benchmark_facts  # noqa: E402
+import collector  # noqa: E402
 import mcp_client  # noqa: E402
 
 TOUR = ['入口', '一号展区', '二号展区']
@@ -59,6 +60,27 @@ def names(facts):
 
 
 # ── 事实的形状 ────────────────────────────────────────────────────────────────
+
+def test_battery_snapshot_uses_latest_valid_dds_reading_including_zero(recorder, monkeypatch):
+    ring = {'dds:/battery': [{'ts': 1, 'text': '{"soc": 80}'},
+                             {'ts': 3, 'text': '{"soc": 0}'},
+                             {'ts': 4, 'text': 'malformed'}],
+            'dds:/sensor/battery': [{'ts': 2, 'text': '{"soc": 76.5}'}]}
+    monkeypatch.setattr(collector, '_source_ring', ring)
+    assert recorder.facts()['sensor_snapshot'] == {'battery_soc': 0}
+    ring['dds:/sensor/battery'].append({'ts': 5, 'text': '{"soc": 75.5}'})
+    assert recorder.facts()['sensor_snapshot'] == {'battery_soc': 75.5}
+
+
+def test_no_battery_evidence_from_replies_or_invalid_readings(recorder, monkeypatch):
+    monkeypatch.setattr(collector, '_source_ring', {
+        'subagent:battery': [{'text': '{"soc": 60}'}],
+        'dds:/channel/request/battery': [{'text': '{"soc": 90}'}],
+        'dds:/battery': [{'text': text} for text in ('{}', '[]', '{"soc": false}',
+                                                      '{"soc": "60"}', '{"soc": -1}')],
+    })
+    assert 'sensor_snapshot' not in recorder.facts()
+
 
 def test_a_navigation_becomes_nav_start_then_arrive(recorder):
     register('a1', 'controlled_spatial', {'action': 'navigate_to_tag',

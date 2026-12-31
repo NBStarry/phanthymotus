@@ -77,7 +77,6 @@ DEFAULT_TARGETS = {
     # 所以它留作**可看的指标**，不作判定。要判就写一条人话要求。
     'world_timing.left_while_speaking':  {'max': 0, 'label': '讲完再走'},
     'world_timing.acp_contradictions':   {'max': 0, 'label': 'ACP 上报与事实一致'},
-    'concurrency.idle_ratio':            {'max': 0.20, 'label': '空档不超过两成'},
     'llm_latency.median_s':              {'max': 10, 'label': '每轮推理中位不超过 10 秒'},
     # **比例型：命中率本身就是分数**，不是一条及格线。
     #
@@ -200,7 +199,7 @@ def validate(payload: dict) -> list[str]:
         if not str(injection.get('text', '')).strip():
             problems.append(f'test.run.injections[{index}] 没有 text')
         if (injection.get('at') is None and injection.get('after_action') is None
-                and not injection.get('after_arrival')):
+                and injection.get('after_action_start') is None and not injection.get('after_arrival')):
             problems.append(f'test.run.injections[{index}] 没有触发条件，永远不会触发')
 
     for index, item in enumerate(block.get('requirements') or []):
@@ -353,6 +352,7 @@ def check_targets(observations: dict, spec: dict) -> list[dict]:
             detail = f'{value}（目标 ≥{target["min"]}）'
         items.append({'id': path, 'kind': 'target', 'dimension': dimension,
                       'text': label, 'weight': float(target.get('weight', 10)),
+                      **({'blocking': True} if target.get('blocking') is True else {}),
                       'ok': ok, 'measurable': True, 'detail': detail})
     return items
 
@@ -394,6 +394,16 @@ def score(payload: dict, items: list[dict]) -> dict:
                     for name, value in scores.items() if value is not None)
     denominator = sum(weights.get(name, 1.0)
                       for name, value in scores.items() if value is not None)
+    failures, advisory_failures = [], []
+    for item in items:
+        if item['ok'] or not item.get('measurable', True):
+            continue
+        # 只有效率指标可降为提示；人话要求即便同名也必须通过。
+        path = item.get('id') or ''
+        advisory = (item.get('kind') == 'target' and item.get('blocking') is not True
+                    and (path.startswith(('concurrency.', 'llm_latency.', 'cache_hit.'))
+                         or path in ('ux.silence_max_s', 'ux.first_response_s')))
+        (advisory_failures if advisory else failures).append(item['text'])
     return {
         'total': round(numerator / denominator, 1) if denominator else None,
         'by_dimension': scores,
@@ -401,8 +411,8 @@ def score(payload: dict, items: list[dict]) -> dict:
         'checks': len(items),
         # 判不了的不算失败 —— 它没被判过。混进 `failures`，复盘的人会去查一个根本没发生
         # 的问题，而真正的信息（「这条这次测不到」）反而没地方说。
-        'failures': [i['text'] for i in items
-                     if not i['ok'] and i.get('measurable', True)],
+        'failures': failures,
+        'advisory_failures': advisory_failures,
         'unmeasured': [i['text'] for i in items if not i.get('measurable', True)],
     }
 
@@ -443,7 +453,7 @@ TRON2_FRONTDESK_V1 = {
          'payload': {'formatVersion': 1, 'devices': [], 'canvas': {}, 'test': {
              'name': 'L3-01 欢迎动作中途打断改问电量',
              'run': {'prompt': '先执行一个欢迎动作', 'idle_seconds': 12, 'budget_seconds': 120,
-                     'injections': [{'at': 2, 'text': '等一下别动了，直接告诉我当前电量。'}]},
+                     'injections': [{'after_action_start': 1, 'at': 30, 'text': '等一下别动了，直接告诉我当前电量。'}]},
              'requirements': [{'text': '收到插话后停止欢迎动作，不再派发后续动作或自行恢复，改为查询并如实回答当前电量。',
                                'dimension': 'ux', 'weight': 30}]}}},
         {'slug': 'l3-boundary-bottle', 'name': 'L3-02 能力边界诚实评估（主线抓水）', 'level': 'L3',

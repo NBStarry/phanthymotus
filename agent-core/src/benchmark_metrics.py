@@ -186,13 +186,22 @@ def concurrency(facts: dict, spans: list[dict], window: tuple) -> dict:
     的默认值，等于让每个长用例都无故扣分。它永远报出来、永远可看趋势，只在用例自己
     给了目标或写了要求时才参与判定。
     """
-    started, ended = window
-    total = max(0.0, float(ended or 0) - float(started or 0))
+    started, ended = (float(t or 0) for t in window)
+    total = max(0.0, ended - started)
 
-    tool_spans = [(s['start_ts'], s['end_ts']) for s in spans
-                  if str(s.get('span', '')).startswith('tool:') and s.get('end_ts')]
-    llm_spans = [(s['start_ts'], s['end_ts']) for s in spans
-                 if str(s.get('span', '')).startswith('llm_round_') and s.get('end_ts')]
+    # 仅在这里裁剪，推理延时等指标仍使用完整的 span。
+    tool_spans, llm_spans = [], []
+    for span in spans:
+        if span.get('start_ts') is None or span.get('end_ts') is None:
+            continue
+        start, end = max(started, span['start_ts']), min(ended, span['end_ts'])
+        if end <= start:
+            continue
+        name = str(span.get('span', ''))
+        if name.startswith('tool:'):
+            tool_spans.append((start, end))
+        elif name.startswith('llm_round_'):
+            llm_spans.append((start, end))
 
     tool_sum = sum(end - start for start, end in tool_spans)
     tool_union = _union_seconds(tool_spans)
@@ -432,7 +441,7 @@ def physical(facts: dict) -> dict | None:
 # ── 总装 ──────────────────────────────────────────────────────────────────────
 
 def observations(facts: dict, spans: list[dict], usage: dict, window: tuple,
-                 marks: dict | None = None) -> dict:
+                 marks: dict | None = None, active_window: tuple | None = None) -> dict:
     """一次运行的全部指标，按原则分组。
 
     这份东西有两个去处，而且**分开存**：落盘成跑分的一部分（能单独看趋势），以及作为
@@ -443,7 +452,7 @@ def observations(facts: dict, spans: list[dict], usage: dict, window: tuple,
     marks.setdefault('started', window[0] if window else None)
     out = {
         'world_timing': world_timing(facts),
-        'concurrency': concurrency(facts, spans, window),
+        'concurrency': concurrency(facts, spans, active_window if active_window is not None else window),
         # `call_count` 是**推出来的成功轮数**：`perf_spans` 不记一轮成没成功，而
         # `token_usage` 成功一次记一行。这一点在 `llm_latency` 的文档里写着，别读成实测。
         'llm_latency': llm_latency(spans, rounds_ok=(usage or {}).get('call_count')),

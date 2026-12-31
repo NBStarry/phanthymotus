@@ -146,7 +146,7 @@ def turns_between(start: float, end: float) -> list:
     return result
 
 
-def spans_between(start: float, end: float) -> list:
+def spans_between(start: float, end: float, *, exclude_subagents: bool = False) -> list:
     """一个时间窗内的 spans，不分 turn。
 
     和 `turns_between` 的区别是**不按轮分组**：基准测试的指标要算的是「这段时间里推理
@@ -157,10 +157,12 @@ def spans_between(start: float, end: float) -> list:
     """
     conn = _get_conn()
     conn.row_factory = sqlite3.Row
-    rows = conn.execute(
-        'SELECT span, component, start_ts, end_ts, duration_ms FROM perf_spans '
-        'WHERE start_ts BETWEEN ? AND ? ORDER BY start_ts',
-        (float(start), float(end))).fetchall()
+    sql = ('SELECT span, component, start_ts, end_ts, duration_ms FROM perf_spans '
+           'WHERE start_ts BETWEEN ? AND ?')
+    if exclude_subagents:
+        # 子代理上报会唤醒主代理；后者的 source 也以 subagent: 开头，但 trace_id 是 UUID。
+        sql += " AND trace_id NOT LIKE 'subagent:%'"
+    rows = conn.execute(sql + ' ORDER BY start_ts', (float(start), float(end))).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -270,11 +272,13 @@ def record_usage(trace_id: str, usage: dict):
     conn.commit()
 
 
-def query_usage_summary(start: float = 0, end: float = 0) -> dict:
+def query_usage_summary(start: float = 0, end: float = 0, *, exclude_subagents: bool = False) -> dict:
     """Aggregate total usage within time range."""
     conn = _get_conn()
     where = 'WHERE 1=1'
     params = []
+    if exclude_subagents:
+        where += " AND trace_id NOT LIKE 'subagent:%'"
     if start:
         where += ' AND created_at >= ?'
         params.append(start)
