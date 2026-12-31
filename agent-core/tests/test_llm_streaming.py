@@ -350,6 +350,33 @@ def test_rejected_thinking_field_is_dropped_and_remembered():
     assert 'thinking_budget' not in fake.calls[2]['extra_body']
 
 
+@pytest.mark.parametrize('field, message', [
+    ('reasoning_effort', 'Error code: 400 - Unexpected reasoning effort none. Supported efforts are xhigh, high, low and off.'),
+    ('thinking_budget', 'invalid thinking budget'),
+])
+def test_spaced_400_drops_only_the_named_field(field, message):
+    fake = _FakeClient([_chunk('hi')])
+    success = fake.chat.completions.create
+    calls = []
+
+    async def create(**kwargs):
+        extra = dict(kwargs.get('extra_body') or {})
+        calls.append(extra)
+        if field in extra:
+            raise openai.BadRequestError(
+                message, response=httpx.Response(400, request=httpx.Request('POST', fake.base_url)),
+                body=None)
+        return await success(**kwargs)
+
+    fake.chat.completions.create = create
+    assert _call(fake)['content'] == 'hi'
+    first, retry = calls
+    assert field in first
+    assert retry == {k: v for k, v in first.items() if k != field}
+    assert {'reasoning', 'thinking', 'chat_template_kwargs'} <= retry.keys()
+    assert fake._thinking_rejected == {field}
+
+
 def test_unnamed_400_drops_the_whole_group_once():
     """网关只回一句 invalid request 时，整组撤掉重试一次，但不永久记账。"""
     fake = _RejectingClient([_chunk('hi')], reject=['thinking'])

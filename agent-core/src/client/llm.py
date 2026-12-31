@@ -612,6 +612,18 @@ def _looks_like_unknown_param(err: str) -> bool:
                                   'unrecognized', 'not allowed', 'invalid request'))
 
 
+def _match_rejected_extra_keys(extra: dict, err: str) -> list[str]:
+    # 有些网关把下划线写成空格。先遮住长字段，避免把 thinking budget 里的 thinking 也撤掉。
+    remaining = err
+    matched = []
+    for key in sorted(extra, key=len, reverse=True):
+        pattern = rf'(?<![\w.]){re.escape(key).replace("_", r"[_ ]")}(?![\w])'
+        if re.search(pattern, remaining, flags=re.IGNORECASE):
+            matched.append(key)
+            remaining = re.sub(pattern, lambda m: ' ' * len(m.group(0)), remaining, flags=re.IGNORECASE)
+    return matched
+
+
 # ── Client ────────────────────────────────────────────────────────────────────
 
 class Client():
@@ -710,11 +722,7 @@ class Client():
                         print(f'[llm] {model} @ {url} cannot disable thinking — '
                               f'retrying at the lowest reasoning setting')
                         continue
-                    # 必须按词边界匹配：`thinking` 是 `thinking_budget` 的前缀，
-                    # 子串匹配会因为后者被拒而把前者一起撤掉——而前者正是对智谱
-                    # 那条线唯一管用的关法。
-                    named = [k for k in extra
-                             if re.search(rf'(?<![\w.]){re.escape(k)}(?![\w])', err)]
+                    named = _match_rejected_extra_keys(extra, err)
                     if named:
                         # 报错点了名：记在 client 上，这个 endpoint 以后都不发了
                         client._thinking_rejected = set(
