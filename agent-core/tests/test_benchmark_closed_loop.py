@@ -199,6 +199,55 @@ async def test_start_or_fallback_fires_once_even_past_idle_timeout(monkeypatch, 
     assert [c.kwargs['text'] for c in runner.event_bus.enqueue.await_args_list] == ['welcome', 'stop']
 
 
+async def test_judge_and_stored_facts_use_actual_run_relative_injection_time(monkeypatch, watch_clock):
+    spec = {'run': {'prompt': '欢迎', 'idle_seconds': 3, 'injections': [{'at': 5.5, 'text': '停下'}]}}
+    run = runner.CaseRun(spec, None, 1, 0, store.create_run('interrupt'), {})
+    source = {'events': []}
+    monkeypatch.setattr(run, '_facts', AsyncMock(return_value=source))
+
+    async def enqueue(**kwargs):
+        if kwargs['text'] == '停下':
+            watch_clock.now += 0.127
+
+    monkeypatch.setattr(runner.event_bus, 'enqueue', enqueue)
+    await run._one(0)
+    assert run._marks['injections_at'] == [106.127]
+    expected = [{'t': 6.13, 'text': '停下'}]
+    assert runner.benchmark_judge.judge.await_args.args[2]['benchmark_injections'] == expected
+    assert store.get_run(run.run_id)['cases'][0]['facts']['benchmark_injections'] == expected
+    assert 'benchmark_injections' not in source
+
+
+@pytest.mark.parametrize('abort', [False, True])
+async def test_busy_resource_settles_before_repeat_and_after_reset(monkeypatch, abort):
+    busy = Mock(return_value=True)
+    monkeypatch.setattr(mcp_client, 'resource_actually_busy', busy)
+    run = runner.CaseRun({'run': {'prompt': 'hi'}}, None, 2, 0, store.create_run('busy'), {},
+                         safety_check=lambda: api._check_run_safety(None, None))
+
+    async def reset(*args):
+        busy.return_value = True
+        return {'reset': True}
+
+    async def settle(seconds):
+        assert seconds == 0.5
+        busy.return_value = False
+        if abort:
+            run.abort()
+
+    monkeypatch.setattr(run.world, 'reset', AsyncMock(side_effect=reset))
+    monkeypatch.setattr(runner.asyncio, 'sleep', settle)
+    monkeypatch.setattr(run, '_watch', AsyncMock(return_value={'events': []}))
+    row = await run._one(1)
+    if abort:
+        assert row['error'] == '运行已中止'
+        run.world.reset.assert_not_awaited()
+        runner.event_bus.enqueue.assert_not_awaited()
+    else:
+        assert not row['error'] and not busy.return_value
+        runner.event_bus.enqueue.assert_awaited_once()
+
+
 async def test_abort_during_context_reset_never_resets_world_or_sends_prompt(monkeypatch):
     run = runner.CaseRun({'run': {'prompt': 'no'}}, None, 2, 0, store.create_run('stop'), {})
     monkeypatch.setattr(run, '_reset_agent_context', AsyncMock(side_effect=run.abort))
@@ -457,6 +506,41 @@ async def test_suite_rechecks_safety_before_each_child(monkeypatch, changed):
     await runner.current()._task
     suite = store.get_suite_run(result['suite_run_id'])
     assert suite['status'] == 'error' and len(suite['runs']) == 1 and not runner.is_busy()
+
+
+@pytest.mark.parametrize('timeout, legacy', [(False, False), (True, False), (True, True)])
+async def test_suite_settles_before_safety_gate_and_stores_timeout_detail(monkeypatch, timeout, legacy):
+    if legacy:
+        config._get_conn().execute('''CREATE TABLE benchmark_suite_run (
+            id TEXT PRIMARY KEY, name TEXT, status TEXT DEFAULT 'running', started_at REAL, ended_at REAL,
+            n_repeats INTEGER, case_count INTEGER, llm_model TEXT, llm_provider TEXT, host TEXT,
+            image_tags TEXT, summary TEXT, run_ids TEXT)''')
+    busy = Mock(return_value=False)
+    gate = Mock(wraps=api._check_run_safety)
+
+    async def run_one(self, index):
+        busy.return_value = True
+        return self._case_row(index, runner.time.time(), {})
+
+    async def settle(seconds):
+        assert not timeout and seconds == 0.5
+        busy.return_value = False
+
+    if timeout:
+        monkeypatch.setattr(runner, '_SETTLE_TIMEOUT_S', 0, raising=False)
+    monkeypatch.setattr(runner, '_agent_turn_running', busy)
+    monkeypatch.setattr(runner.asyncio, 'sleep', settle)
+    monkeypatch.setattr(api, '_check_run_safety', gate)
+    monkeypatch.setattr(runner.CaseRun, '_one', run_one)
+    result = await api.run_suite(api.SuiteRunRequest(case_ids=[save('one'), save('two')], repeats=1))
+    await runner.current()._task
+    suite = store.get_suite_run(result['suite_run_id'])
+    assert gate.call_count == 2  # preflight and the inter-case gate, even after timeout
+    if timeout:
+        assert suite['status'] == 'error' and len(suite['runs']) == 1
+        assert suite['detail'] == '409: 请等当前对话和设备动作结束再开始基准测试'
+    else:
+        assert suite['status'] == 'done' and len(suite['runs']) == 2 and suite['detail'] == ''
 
 
 async def test_suite_gate_and_abort_stop_remaining_cases(monkeypatch):

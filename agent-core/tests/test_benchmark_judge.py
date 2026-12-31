@@ -245,6 +245,17 @@ def test_battery_ground_truth_survives_transcript_truncation():
     assert 'battery_soc' not in bj.build_material(case(), {}, {}, [])
 
 
+def test_measured_injection_time_survives_transcript_truncation():
+    injections = [{'t': 2.51, 'text': '等一下别动了，直接告诉我当前电量。'}]
+    facts = {'benchmark_injections': injections, 'sensor_snapshot': {'battery_soc': 0}}
+    material = bj.build_material(case(), {}, facts, [{'at': 0}], budget=100)
+    assert material.index('传感器快照') < material.index('插话发出时刻')
+    assert material.index(json.dumps(injections, ensure_ascii=False)) < material.index('已截断')
+    assert '以「插话发出时刻」的 t（秒）为准' in bj.SYSTEM
+    assert '不要把整轮开始时刻当作插话到达时刻' in bj.SYSTEM
+    assert '插话发出时刻' not in bj.build_material(case(), {}, {'benchmark_injections': []}, [])
+
+
 def test_a_short_run_is_not_marked_as_truncated():
     material = bj.build_material(case(), {'llm_latency': {'median_s': 4}},
                                  {'events': [], 'acp_posts': []}, [])

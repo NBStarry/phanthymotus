@@ -670,12 +670,26 @@ def test_the_trigger_prefers_what_a_person_said(monkeypatch):
     monkeypatch.setattr(chat_history, 'get_session_turns', lambda sid: [{
         'started_at': stored['started_at'], 'updated_at': stored['started_at'] + 3,
         'messages': [
-            {'role': 'user', 'content': '<status time="2026-09-20"> <active_tasks>…'},
+            {'role': 'user', 'content': '<status time="2026-09-20"> <active_tasks>…</active_tasks></status>'},
             {'role': 'user', 'content': '先等一下，我想先看看那边那个算力工厂'},
         ]}])
 
     assert asyncio.run(benchmark.run_timeline(run_id))['agent'][0]['trigger'] \
         == '先等一下，我想先看看那边那个算力工厂'
+
+
+def test_mid_turn_notification_does_not_replace_the_opening_event():
+    opening = '<event source="message" ts="0">先执行一个欢迎动作</event>'
+    triggers = ['  <status time="2026-09-20">\n<active_tasks>…</active_tasks>\n</status>\n\n' + opening,
+                '[system notification source=message]\n等一下别动了，直接告诉我当前电量。']
+    assert benchmark._trigger_of(triggers) == opening
+
+
+def test_only_complete_leading_status_blocks_are_skipped():
+    assert benchmark._trigger_of([]) == ''
+    assert benchmark._trigger_of(['<status>…</status>', '<status>…</status>']) == '（状态刷新）'
+    for text in ('<status>未闭合', '正文 <status>…</status>'):
+        assert benchmark._trigger_of([text]) == text
 
 
 def test_a_turn_woken_only_by_a_status_refresh_says_so(monkeypatch):

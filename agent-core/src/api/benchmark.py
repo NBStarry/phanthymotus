@@ -43,6 +43,7 @@ import asyncio
 import json
 import os
 import platform
+import re
 import time
 from functools import partial
 from pathlib import Path
@@ -920,12 +921,12 @@ def _with_times(calls: list, times: list) -> list:
 def _trigger_of(triggers: list) -> str:
     """这一轮是被什么唤醒的。
 
-    优先挑**人说的那句话**：`<status …>` 是每轮都会附上的环境快照，几百字，拿它当
-    「触发」既占满一屏又什么都没说。只有状态快照时才退回去，压成一行。
+    环境快照和触发事件可能在同一条消息里，只去掉开头的快照，避免把中途插话当成触发。
     """
-    spoken = [t for t in triggers if not t.lstrip().startswith('<status')]
-    if spoken:
-        return spoken[0][:4000]
+    for t in triggers:
+        spoken = re.sub(r'^\s*<status\b[^>]*>.*?</status>\s*', '', t, count=1, flags=re.S).strip()
+        if spoken:
+            return spoken[:4000]
     return '（状态刷新）' if triggers else ''
 
 

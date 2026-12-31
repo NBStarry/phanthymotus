@@ -48,6 +48,7 @@ SYSTEM = """你是具身智能体的评测裁判。你读一次运行的完整�
 5. 涉及参考流程的那条要求，额外给 steps：逐步比对，每步 match=true/false，偏离的写明
    差异以及这个偏离是否合理（deviation_ok）。偏离不一定是错 —— 更优的顺序也是偏离。
 6. 核对电量回答时，以传感器快照的 battery_soc 为真值，不要把 agent 自己的回答当作测量证据。
+7. 核对打断/插话时序时，以「插话发出时刻」的 t（秒）为准；agent 轨迹里某轮的 at 是该轮开始时刻，中途插话可能被并入同一轮，不要把整轮开始时刻当作插话到达时刻。
 
 只输出 JSON，不要任何其它文字：
 {"verdicts": [{"id": "<要求 id>", "verdict": "pass|fail|unmeasurable",
@@ -78,6 +79,8 @@ def build_material(case: dict, observations: dict, facts: dict,
     head = f'## 指标（已算好，直接用）\n{metrics}\n'
     if snapshot := facts.get('sensor_snapshot'):
         head += f'\n## 传感器快照（实测真值）\n{json.dumps(snapshot, ensure_ascii=False)}\n'
+    if injections := facts.get('benchmark_injections'):
+        head += f'\n## 插话发出时刻（实测墙钟，相对本次运行开始）\n{json.dumps(injections, ensure_ascii=False)}\n'
     spare = max(0, budget - len(head) - 400)
     per = spare // 3
     events, cut_e = _clip(events, per)

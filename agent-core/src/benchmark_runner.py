@@ -46,6 +46,7 @@ peer 那条路**是**核画布绑定的（`canvas_binding.is_bound`）—— 本
 from __future__ import annotations
 
 import asyncio
+import json
 import statistics
 import sys
 import time
@@ -68,6 +69,8 @@ REPORT_TOOL = 'sim_report'
 
 # 轮询事实的间隔。事实是驱动侧累积的，问快了只是白问。
 _POLL_SECONDS = 2.0
+_SETTLE_TIMEOUT_S = 30.0
+_SETTLE_POLL_S = 0.5
 
 # 运行期间世界的持有者。`sim_scenario` 的 `load`/`reset` 是 LLM 可调用的 action ——
 # 没有这把锁，被测的 agent 能重置正在测它的那次测量。
@@ -345,6 +348,24 @@ def _agent_turn_running() -> bool:
     return bool(running and running())
 
 
+async def _wait_idle(abort_check, timeout: float | None = None) -> None:
+    # 给上一轮和 reset 留出收尾时间；超时后仍由原来的安全闸决定能否继续。
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + (_SETTLE_TIMEOUT_S if timeout is None else timeout)
+    while (not abort_check() and clock() < deadline
+           and (_agent_turn_running() or mcp_client.resource_actually_busy(None))):
+        await asyncio.sleep(_SETTLE_POLL_S)
+
+
+def _exc_message(exc: Exception) -> str:
+    if not hasattr(exc, 'detail'):
+        return str(exc) or type(exc).__name__
+    detail = exc.detail
+    message = detail if isinstance(detail, str) else json.dumps(detail, ensure_ascii=False, default=str)
+    status = getattr(exc, 'status_code', None)
+    return f'{status}: {message}' if status is not None else message
+
+
 # ── 一次运行 ──────────────────────────────────────────────────────────────────
 
 class CaseRun:
@@ -369,7 +390,7 @@ class CaseRun:
         self.summary = {}
         self.score_total = None
         self._agent_track = None
-        self._marks = {'injections_at': []}
+        self._marks = {'injections_at': [], 'injections': []}
         self.environment = environment
         self.state = 'starting'
         self.repeat_idx = 0
@@ -402,7 +423,7 @@ class CaseRun:
             self.state = 'aborted' if self._abort.is_set() else 'done'
         except Exception as exc:                     # noqa: BLE001 — 落盘比崩掉有用
             self.state = 'error'
-            self.error = str(exc)
+            self.error = _exc_message(exc)
         finally:
             # 把世界还给画布。不还，下一个人连 reset 都调不动，而错误信息会指向一次
             # 早就结束的运行。真机这一侧还给的是事实记录器 —— 不停的话，运行结束后
@@ -410,7 +431,7 @@ class CaseRun:
             try:
                 await self.world.release()
             except Exception as exc:
-                self.state, self.error = 'error', str(exc)
+                self.state, self.error = 'error', _exc_message(exc)
             await self._finish()
 
     async def _reset_agent_context(self) -> None:
@@ -429,6 +450,11 @@ class CaseRun:
                 await manager.discard_all('benchmark repeat reset')
 
     async def _one(self, index: int) -> dict:
+        if index > 0:
+            started = time.time()  # 仅在等待中止时计入等待耗时。
+            await _wait_idle(self._abort.is_set)
+            if self._abort.is_set():
+                return self._case_row(index, started, {}, error='运行已中止')
         await self._reset_agent_context()
         run = self.case.get('run') or {}
         started = time.time()
@@ -436,11 +462,14 @@ class CaseRun:
             return self._case_row(index, started, {}, error='运行已中止')
         # UX 那几个指标要知道「用户是什么时候说完的」「插话是什么时候发出去的」。
         # 只有这里知道 —— 事实流里没有这两个时刻，它记的是机器人做了什么。
-        self._marks = {'started': started, 'prompt_at': None, 'injections_at': []}
+        self._marks = {'started': started, 'prompt_at': None, 'injections_at': [], 'injections': []}
 
         reset = await self.world.reset(run, self.seed + index)
         if 'error' in reset:
             return self._case_row(index, started, {}, error=reset['error'])
+        if self._abort.is_set():
+            return self._case_row(index, started, {}, error='运行已中止')
+        await _wait_idle(self._abort.is_set)
         if self._abort.is_set():
             return self._case_row(index, started, {}, error='运行已中止')
 
@@ -462,6 +491,8 @@ class CaseRun:
         track = _agent_track(session_id, *window)
         if self._agent_track is None and facts:
             self._agent_track = track  # 与旧时间线上第一份可用的世界事实配对。
+        if self._marks.get('injections'):
+            facts = {**facts, 'benchmark_injections': list(self._marks['injections'])}
         evidence = {'facts': facts, 'session_id': session_id, 'agent_track': track}
         if facts.get('error') or self._abort.is_set():
             return self._case_row(index, started, evidence, error=facts.get('error') or '运行已中止')
@@ -561,6 +592,8 @@ class CaseRun:
                     await self._say(injection.get('text', ''))
                     last_activity_ts = last_change = time.time()
                     self._marks['injections_at'].append(last_change)
+                    self._marks['injections'].append({'t': round(last_change - started, 2),
+                                                      'text': str(injection.get('text') or '')})
                     injection['done'] = True
 
             # 已经触发、还没发出去的插话必须发完再收尾。世界跑得比 LLM 快的时候
@@ -713,9 +746,13 @@ class SuiteRun:
             for index, (case_id, name, case) in enumerate(self.cases):
                 if self._abort:
                     break
-                if index and self.safety_check is not None:
+                if index > 0:
+                    await _wait_idle(lambda: self._abort)
+                    if self._abort:
+                        break
                     # 一批可能要跑很久，不能拿开跑时的确认替后来换上去的设备背书。
-                    self.safety_check()
+                    if self.safety_check is not None:
+                        self.safety_check()
                 self.case_index = index
                 run_id = benchmark_store.create_run(name, n_repeats=self.repeats,
                                                     suite_run_id=self.suite_run_id, **self.environment)
@@ -735,10 +772,10 @@ class SuiteRun:
                     return
             self.state = 'aborted' if self._abort else 'done'
         except Exception as exc:
-            self.state, self.error = 'error', str(exc)
+            self.state, self.error = 'error', _exc_message(exc)
         finally:
             benchmark_store.finish_suite_run(self.suite_run_id, status=self.state,
-                                             summary=summarize(rows), run_ids=run_ids)
+                                             summary=summarize(rows), run_ids=run_ids, detail=self.error)
 
     def snapshot(self) -> dict:
         current = self.active.snapshot() if self.active else {

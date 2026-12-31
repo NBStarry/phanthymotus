@@ -52,7 +52,7 @@ _SCHEMA = (
         started_at REAL NOT NULL, ended_at REAL, n_repeats INTEGER NOT NULL DEFAULT 1,
         case_count INTEGER NOT NULL DEFAULT 0, llm_model TEXT DEFAULT '',
         llm_provider TEXT DEFAULT '', host TEXT DEFAULT '', image_tags TEXT DEFAULT '{}',
-        summary TEXT DEFAULT '{}', run_ids TEXT DEFAULT '[]'
+        summary TEXT DEFAULT '{}', run_ids TEXT DEFAULT '[]', detail TEXT DEFAULT ''
     )
     ''',
     '''
@@ -102,6 +102,7 @@ _ADDITIONS = (
     'ALTER TABLE benchmark_run ADD COLUMN agent_track TEXT',
     "ALTER TABLE benchmark_run ADD COLUMN summary TEXT DEFAULT '{}'",
     "ALTER TABLE benchmark_run ADD COLUMN suite_run_id TEXT DEFAULT ''",
+    "ALTER TABLE benchmark_suite_run ADD COLUMN detail TEXT DEFAULT ''",
 )
 
 
@@ -331,10 +332,10 @@ def create_suite_run(name: str, *, n_repeats: int = 1, case_count: int = 0,
 
 
 def finish_suite_run(suite_run_id: str, *, status: str = 'done', summary: dict | None = None,
-                     run_ids: list[str] | None = None) -> None:
+                     run_ids: list[str] | None = None, detail: str = '') -> None:
     with _get_conn() as conn:
-        conn.execute('UPDATE benchmark_suite_run SET status=?, ended_at=?, summary=?, run_ids=? WHERE id=?',
-                     (status, time.time(), _dumps(summary or {}), _dumps(run_ids or []), suite_run_id))
+        conn.execute('UPDATE benchmark_suite_run SET status=?, ended_at=?, summary=?, run_ids=?, detail=? WHERE id=?',
+                     (status, time.time(), _dumps(summary or {}), _dumps(run_ids or []), detail, suite_run_id))
 
 
 def _suite_rows(suite_id: str, limit: int) -> list[dict]:
@@ -345,6 +346,7 @@ def _suite_rows(suite_id: str, limit: int) -> list[dict]:
     suites = []
     for row in rows:
         suite = dict(zip(names, row))
+        suite['detail'] = suite.get('detail') or ''
         for field in ('image_tags', 'summary'):
             suite[field] = _loads(suite[field], {})
         # 子运行开始就能看到；不依赖整批结束后才写入的 run_ids。
